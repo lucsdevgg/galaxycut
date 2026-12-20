@@ -294,6 +294,7 @@ function GeneralSwitches() {
   const snapEnabled = useSettings((s) => s.snapEnabled);
   const marqueeMode = useSettings((s) => s.marqueeMode);
   const introSound = useSettings((s) => s.introSound);
+  const introEnabled = useSettings((s) => s.introEnabled);
   const showWaveOnVideo = useSettings((s) => s.showWaveOnVideo);
   const resetInspectorOnSelect = useSettings((s) => s.resetInspectorOnSelect);
   const favoritesEnabled = useFavorites((s) => s.enabled);
@@ -326,6 +327,13 @@ function GeneralSwitches() {
             </button>
           ))}
         </div>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="text-[11px] font-medium text-zinc-300">{t("st.intro")}</p>
+          <p className="text-[10px] text-zinc-500">{t("st.introHint")}</p>
+        </div>
+        <Switch aria-label={t("st.intro")} checked={introEnabled} onCheckedChange={(v) => set({ introEnabled: v })} className="data-[state=checked]:bg-[var(--gc-accent)]" />
       </div>
       <div className="flex items-center justify-between gap-3">
         <div>
