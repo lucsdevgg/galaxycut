@@ -689,6 +689,13 @@ describe("P-03 preview adaptativo com teto de DPR", () => {
     expect(previewScaleFor("auto", 8, 0.5)).toBe(1);
     expect(previewScaleFor("auto", 20, 0.5)).toBe(0.5); // zona morta
   });
+  it("durante o play nunca sobe a escala (sem oscilação); pausado sobe", () => {
+    expect(previewScaleFor("auto", 8, 0.25, { playing: true })).toBe(0.25);
+    expect(previewScaleFor("auto", 8, 0.5, { playing: true })).toBe(0.5);
+    expect(previewScaleFor("auto", 8, 0.25, { playing: false })).toBe(0.5);
+    // descer durante o play continua permitido
+    expect(previewScaleFor("auto", 40, 1, { playing: true })).toBe(0.5);
+  });
   it("qualidade fixa manda", () => {
     expect(previewScaleFor("full", 100, 0.25)).toBe(1);
     expect(previewScaleFor("half", 1, 1)).toBe(0.5);

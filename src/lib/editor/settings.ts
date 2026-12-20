@@ -38,6 +38,8 @@ export interface AppSettings {
   pixabayOptIn: boolean;
   /** sons da intro (clique + whoosh) — ligado por padrão */
   introSound: boolean;
+  /** animação de entrada (intro) — ligada por padrão */
+  introEnabled: boolean;
   /** verificador de atualização automático (mostra changelog quando sai versão nova) */
   autoUpdateCheck: boolean;
   /** autosave em DISCO (app de desktop): intervalo em minutos (0 = desligado) */
@@ -89,6 +91,7 @@ function load(): Partial<AppSettings> {
       marqueeMode: parsed.marqueeMode ?? "mouse",
       pixabayOptIn: parsed.pixabayOptIn ?? false,
       introSound: parsed.introSound ?? true,
+      introEnabled: parsed.introEnabled ?? true,
     };
   } catch {
     return {};
@@ -120,6 +123,7 @@ function persist(s: AppSettings) {
         marqueeMode: s.marqueeMode,
         pixabayOptIn: s.pixabayOptIn,
         introSound: s.introSound,
+        introEnabled: s.introEnabled,
       })
     );
   } catch {
@@ -150,6 +154,7 @@ export const useSettings = create<AppSettings>((set, get) => ({
   marqueeMode: "mouse",
   pixabayOptIn: false,
   introSound: true,
+  introEnabled: true,
   ...boot,
   set: (patch) => {
     set(patch as AppSettings);

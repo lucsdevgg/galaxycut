@@ -29,6 +29,11 @@ export interface RenderAssets {
   statusOf?: (clipId: string) => MediaStatus;
   /** v7: quanto do arquivo já carregou (0..1) — o placeholder mostra a % */
   progressOf?: (clipId: string) => number | null;
+  /** perf: SÓ o preview liga. Permite pular atribuições identidade
+   *  (globalAlpha=1, filter="none", composite="source-over") porque o
+   *  renderPreview garante esse estado base antes do drawFrame.
+   *  Exportação NUNCA passa esta flag — caminho dela fica intacto. */
+  preview?: boolean;
 }
 
 /** opções extras de camada (usadas pelas transições) */
@@ -39,6 +44,7 @@ interface LayerOpts {
   scaleMul?: number;
   blurPx?: number;
   rotDeg?: number; // rotação extra (graus) — usada pela transição Giro 3D
+  preview?: boolean; // repasse da flag preview-only (ver RenderAssets)
 }
 
 const IDENTITY: LayerOpts = { alpha: 1 };
@@ -89,9 +95,9 @@ export function drawFrame(
       if (trans) {
         const prevRaw = prevClip(clips, c);
         const prev = prevRaw ? effectiveCaptionPos(prevRaw) : null;
-        drawTextTransition(ctx, W, H, c, prev, trans.p, trans.type, t);
+        drawTextTransition(ctx, W, H, c, prev, trans.p, trans.type, t, assets.preview);
       } else {
-        drawTextLayer(ctx, W, H, c, t, { alpha: c.opacity * fadeEnvelope(c, t) });
+        drawTextLayer(ctx, W, H, c, t, { alpha: c.opacity * fadeEnvelope(c, t), preview: assets.preview });
       }
     }
   }
@@ -148,10 +154,10 @@ function drawVisualClip(
   const prev = prevClip(clips, c);
   const p = trans.p;
   const type = trans.type;
-  const cur = (o: Partial<LayerOpts>) => drawMediaLayer(ctx, W, H, c, t, assets, { ...IDENTITY, alpha: 1, ...o });
+  const cur = (o: Partial<LayerOpts>) => drawMediaLayer(ctx, W, H, c, t, assets, { ...IDENTITY, alpha: 1, preview: assets.preview, ...o });
   const old = (o: Partial<LayerOpts>) => {
     if (!prev) return;
-    drawMediaLayer(ctx, W, H, prev, t, assets, { ...IDENTITY, alpha: 1, ...o });
+    drawMediaLayer(ctx, W, H, prev, t, assets, { ...IDENTITY, alpha: 1, preview: assets.preview, ...o });
   };
 
   switch (type) {
@@ -1264,15 +1270,19 @@ function drawMediaLayer(
   const rot = st.rotation + st.extraRot + st.shakeRot + (opts.rotDeg ?? 0);
 
   ctx.save();
-  ctx.globalAlpha = effAlpha;
-  ctx.filter = buildEvaluatedFilter(st, H, opts.blurPx);
+  // preview: estado base garantido (alpha 1 / filter none / source-over) —
+  // atribuição identidade é custo à toa no caminho quente do tablet
+  if (!assets.preview || effAlpha < 0.999) ctx.globalAlpha = effAlpha;
+  const layerFilter = buildEvaluatedFilter(st, H, opts.blurPx);
+  if (!assets.preview || layerFilter !== "none") ctx.filter = layerFilter;
   ctx.translate(cx, cy);
   if (rot) ctx.rotate((rot * Math.PI) / 180);
   if (st.extraScaleX !== 1 || st.extraScaleY !== 1) {
     ctx.scale(st.extraScaleX ?? 1, st.extraScaleY ?? 1);
   }
   if (c.flipH || c.flipV) ctx.scale(c.flipH ? -1 : 1, c.flipV ? -1 : 1);
-  ctx.globalCompositeOperation = blendToComposite(c.blendMode);
+  const layerComposite = blendToComposite(c.blendMode);
+  if (!assets.preview || layerComposite !== "source-over") ctx.globalCompositeOperation = layerComposite;
   if (c.maskShape && c.maskShape !== "none") {
     ctx.beginPath();
     if (c.maskShape === "circle") ctx.ellipse(0,0,dw/2,dh/2,0,0,Math.PI*2);
@@ -1341,7 +1351,7 @@ function drawMediaLayer(
     } else {
       ctx.drawImage(d.el, src.sx, src.sy, src.sw, src.sh, -dw / 2, -dh / 2, dw, dh);
     }
-    ctx.globalCompositeOperation = "source-over";
+    if (layerComposite !== "source-over") ctx.globalCompositeOperation = "source-over";
 
     // Aplicação de efeitos de pós-processamento (Glitch, VHS, Glow, Vinheta, Aberração, Thermal, FilmGrain, etc.)
     applyPostEffects(ctx, W, H, c, t, d, dw, dh, st);
@@ -1359,11 +1369,12 @@ function drawTextTransition(
   prev: Clip | null,
   p: number,
   type: TransitionType,
-  t: number
+  t: number,
+  preview?: boolean
 ) {
-  const cur = (o: Partial<LayerOpts>) => drawTextLayer(ctx, W, H, c, t, { ...IDENTITY, alpha: 1, ...o });
+  const cur = (o: Partial<LayerOpts>) => drawTextLayer(ctx, W, H, c, t, { ...IDENTITY, alpha: 1, preview, ...o });
   const old = (o: Partial<LayerOpts>) => {
-    if (prev?.text) drawTextLayer(ctx, W, H, prev, t, { ...IDENTITY, alpha: 1, ...o });
+    if (prev?.text) drawTextLayer(ctx, W, H, prev, t, { ...IDENTITY, alpha: 1, preview, ...o });
   };
   switch (type) {
     case "fade":
@@ -1708,7 +1719,7 @@ function drawTextLayer(ctx: CanvasRenderingContext2D, W: number, H: number, c: C
   const rot = st.rotation + st.extraRot + st.shakeRot + (opts.rotDeg ?? 0);
 
   ctx.save();
-  ctx.globalAlpha = effAlpha;
+  if (!opts.preview || effAlpha < 0.999) ctx.globalAlpha = effAlpha;
   const totalBlur = (st.blur || 0) + (st.extraBlur || 0) + (opts.blurPx ? (opts.blurPx * 1080) / H : 0);
   // B-02: blur escala com a resolução (prévia = export 4K)
   if (totalBlur > 0.5) ctx.filter = `blur(${(totalBlur * H) / 1080}px)`;

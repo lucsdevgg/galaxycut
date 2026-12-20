@@ -31,12 +31,23 @@ export const MAX_LIVE_ELEMENTS = 16;
  * de frame passa de ~26ms e sobe de volta com folga (<12ms), com zona
  * morta no meio pra não oscilar. Qualidade fixa manda direto.
  */
-export function previewScaleFor(quality: PreviewQuality, frameMsAvg: number, current: number): number {
+export function previewScaleFor(
+  quality: PreviewQuality,
+  frameMsAvg: number,
+  current: number,
+  opts?: { playing?: boolean }
+): number {
   if (quality === "full") return 1;
   if (quality === "half") return 0.5;
   if (quality === "quarter") return 0.25;
   if (frameMsAvg > 26) return current > 0.5 ? 0.5 : 0.25;
-  if (frameMsAvg < 12) return current < 0.5 ? 0.5 : 1;
+  if (frameMsAvg < 12) {
+    const next = current < 0.5 ? 0.5 : 1;
+    // perf: NUNCA sobe a escala durante o play — subir realoca o backing
+    // store no meio da reprodução (engasgo) e era a fonte da oscilação
+    // sobe/desce. A subida acontece pausado, pro quadro parado ficar nítido.
+    return opts?.playing && next > current ? current : next;
+  }
   return current;
 }
 
@@ -72,6 +83,17 @@ class PlaybackEngine {
   private frameMsAvg = 16;
   private previewScale = 1;
   private lastScaleChangeAt = 0;
+  // perf: cap de render no fps do projeto (tela 90/120Hz não redesenha o
+  // mesmo quadro de vídeo 3–4×) + intervalo REAL entre renders (EMA) pra
+  // adaptativa enxergar custo de GPU/composição, não só o JS síncrono
+  private lastRenderAt = 0;
+  private nextRenderDueAt = 0; // acumulador de fase do cap (24fps em 90Hz média exata)
+  private renderIntervalAvg = 0; // 0 = sem amostra ainda
+  // perf: tamanho CSS do canvas cacheado via ResizeObserver (sem ler
+  // clientWidth/clientHeight — layout — a cada frame)
+  private canvasCssW = 0;
+  private canvasCssH = 0;
+  private canvasRO: ResizeObserver | null = null;
   private lastEvictAt = 0;
   private disposed = false;
   /** deu play com mídia ainda carregando? segura e toca sozinho quando 100% chegar */
@@ -179,7 +201,22 @@ class PlaybackEngine {
 
   bind(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
+    // alpha:false — o preview sempre pinta o fundo inteiro (letterbox +
+    // drawFrame preenche preto), então o compositor pode tratar o canvas
+    // como opaco (sem blend com a página). Se o canvas já tinha contexto,
+    // o navegador devolve o existente e ignora o atributo (sem erro).
+    this.ctx = canvas.getContext("2d", { alpha: false });
+    this.canvasCssW = canvas.clientWidth;
+    this.canvasCssH = canvas.clientHeight;
+    this.canvasRO?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      this.canvasRO = new ResizeObserver(() => {
+        this.canvasCssW = canvas.clientWidth;
+        this.canvasCssH = canvas.clientHeight;
+        this.dirty = true;
+      });
+      this.canvasRO.observe(canvas);
+    }
     this.startLoop();
     // hook de depuração/testes: window.__gcEngine (sem ele, o motor é
     // inacessível do console — todo smoke test de mídia passa por aqui)
@@ -196,6 +233,8 @@ class PlaybackEngine {
 
   dispose() {
     this.disposed = true;
+    this.canvasRO?.disconnect();
+    this.canvasRO = null;
     cancelAnimationFrame(this.raf);
     cancelAnimationFrame(this.glideRaf);
     this.glideTarget = null;
@@ -213,6 +252,17 @@ class PlaybackEngine {
     const loop = (now: number) => {
       if (this.disposed) return;
       const pb = usePlayback.getState();
+      // perf: CAP DE CADÊNCIA no fps do projeto. O relógio continua sendo
+      // avaliado a cada rAF (stall/líder/fim respondem na hora), mas
+      // publicar o playhead (re-render de assinantes), sincronizar mídia,
+      // atualizar áudio e desenhar só acontecem no ritmo do projeto —
+      // numa tela de 90/120Hz o quadro de 30fps era redesenhado 3–4×
+      // (judder + GPU à toa no tablet). Edição durante o play (dirty)
+      // fura o cap pra resposta ser imediata. Tolerância de 1ms evita
+      // pular um vsync por jitter quando fps do projeto == Hz da tela.
+      const projFps = Math.max(12, Math.min(60, useProject.getState().project.fps || 30));
+      const effFps = Math.min(60, projFps * Math.max(1, Math.abs(this.shuttleRate)));
+      const renderDue = !pb.playing || this.dirty || now >= this.nextRenderDueAt - 1;
       if (pb.playing) {
         const wallT = this.clockStart + ((now - this.clockT0) / 1000) * this.shuttleRate;
 
@@ -342,7 +392,9 @@ class PlaybackEngine {
           // shuttle ela volta de propósito). O clamp fica AQUI (e não no
           // store) porque o store também é usado pelo SCRUB do usuário.
           if (this.shuttleRate > 0 && nextT < pb.playhead) nextT = pb.playhead;
-          usePlayback.getState().setPlayhead(Math.max(0, nextT));
+          // só publica no ritmo do cap (ver renderDue) — o relógio interno
+          // segue exato; quem assina o store recebe no fps do projeto
+          if (renderDue) usePlayback.getState().setPlayhead(Math.max(0, nextT));
         }
       }
       const cur = usePlayback.getState();
@@ -356,11 +408,26 @@ class PlaybackEngine {
         this.lastEvictAt = now;
         this.evictFarElements(cur.playhead);
       }
-      if (cur.playing || this.dirty) {
+      if ((cur.playing && renderDue) || this.dirty) {
+        const syncStart = performance.now();
         this.syncMedia(cur.playhead, cur.playing);
         this.updateAudio(cur.playhead);
-        this.renderPreview(cur.playhead);
+        // custo do sync entra na conta da adaptativa (antes ela media só
+        // o desenho e não via sync/áudio estourando o orçamento)
+        this.renderPreview(cur.playhead, performance.now() - syncStart);
         this.dirty = false;
+        if (cur.playing) {
+          // avança a fase pelo orçamento (não por "agora"): em tela cuja
+          // grade de vsync não divide o fps do projeto (24 em 90Hz), os
+          // intervalos alternam 44/44/44/33ms e a média é 24fps exatos.
+          // Atraso maior que um orçamento (stall/aba) reseta a fase —
+          // sem rajada de catch-up. Render forçado por edição idem.
+          const budgetMs = 1000 / effFps;
+          this.nextRenderDueAt =
+            this.nextRenderDueAt > 0 && now - this.nextRenderDueAt < budgetMs && now >= this.nextRenderDueAt - 1
+              ? this.nextRenderDueAt + budgetMs
+              : now + budgetMs;
+        }
       }
       this.raf = requestAnimationFrame(loop);
     };
@@ -883,10 +950,23 @@ class PlaybackEngine {
   }
 
   // ---------- render ----------
-  renderPreview(t: number) {
+  renderPreview(t: number, syncMs = 0) {
     if (!this.canvas || !this.ctx) return;
     const frameStart = performance.now();
     const { project, tracks, clips } = useProject.getState();
+    const playing = usePlayback.getState().playing;
+    // perf: intervalo REAL entre renders durante o play (EMA). Se a GPU/
+    // composição segura o quadro, o JS síncrono parece barato mas o
+    // intervalo estoura — a adaptativa precisa ver os dois.
+    if (playing && this.lastRenderAt > 0) {
+      const interval = frameStart - this.lastRenderAt;
+      const budget = 1000 / Math.max(12, Math.min(60, project.fps || 30));
+      if (interval >= budget * 0.5 && interval < 250) {
+        this.renderIntervalAvg =
+          this.renderIntervalAvg === 0 ? interval : this.renderIntervalAvg * 0.85 + interval * 0.15;
+      }
+    }
+    this.lastRenderAt = frameStart;
     const cv = this.canvas;
     // P-03: DPR com teto (1,5 no automático) + escala adaptativa pela
     // qualidade escolhida + teto de pixels do backing store — efeito por
@@ -894,8 +974,12 @@ class PlaybackEngine {
     const quality = useSettings.getState().previewQuality ?? "auto";
     const dprCap = quality === "full" ? 2 : 1.5;
     const dpr = Math.min(dprCap, window.devicePixelRatio || 1);
-    let w = Math.max(1, Math.round(cv.clientWidth * dpr * this.previewScale));
-    let h = Math.max(1, Math.round(cv.clientHeight * dpr * this.previewScale));
+    // perf: tamanho CSS do cache (ResizeObserver no bind) — sem forçar
+    // layout lendo clientWidth/Height a cada frame
+    const cssW = this.canvasCssW || cv.clientWidth;
+    const cssH = this.canvasCssH || cv.clientHeight;
+    let w = Math.max(1, Math.round(cssW * dpr * this.previewScale));
+    let h = Math.max(1, Math.round(cssH * dpr * this.previewScale));
     const MAX_PIXELS = quality === "full" ? 4_200_000 : 1_600_000;
     if (w * h > MAX_PIXELS) {
       const k = Math.sqrt(MAX_PIXELS / (w * h));
@@ -908,6 +992,15 @@ class PlaybackEngine {
     }
     const ctx = this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    // estado base GARANTIDO pro drawFrame em modo preview: é o que permite
+    // pular atribuições identidade (globalAlpha=1, filter="none",
+    // composite="source-over") dentro das camadas sem mudar o resultado.
+    // Smoothing menor no preview (export não passa por aqui).
+    ctx.globalAlpha = 1;
+    ctx.filter = "none";
+    ctx.globalCompositeOperation = "source-over";
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = quality === "full" && this.previewScale >= 1 ? "medium" : "low";
     ctx.fillStyle = "#05070a";
     ctx.fillRect(0, 0, w, h);
     // encaixa o projeto no canvas (letterbox)
@@ -922,13 +1015,18 @@ class PlaybackEngine {
       getElement: (clipId) => this.elements.get(this.bindings.get(clipId) ?? ""),
       statusOf: (clipId) => this.statusOf(clipId),
       progressOf: (clipId) => this.loadProgress(clipId),
+      preview: true, // atalhos SÓ do preview — export nunca liga esta flag
     });
     ctx.restore();
-    // P-03: mede o frame e ajusta a escala (no máximo 1×/segundo)
-    const frameMs = performance.now() - frameStart;
+    // P-03: mede o frame (sync + desenho) e ajusta a escala (máx. 1×/s).
+    // Custo efetivo = JS + estouro do intervalo real além do orçamento do
+    // fps do projeto (GPU/composição segurando o quadro conta também).
+    const frameMs = syncMs + (performance.now() - frameStart);
     this.frameMsAvg = this.frameMsAvg * 0.9 + frameMs * 0.1;
     if (frameStart - this.lastScaleChangeAt > 1000) {
-      const next = previewScaleFor(quality, this.frameMsAvg, this.previewScale);
+      const budget = 1000 / Math.max(12, Math.min(60, project.fps || 30));
+      const overrun = this.renderIntervalAvg > 0 ? Math.max(0, this.renderIntervalAvg - budget) : 0;
+      const next = previewScaleFor(quality, this.frameMsAvg + overrun, this.previewScale, { playing });
       if (next !== this.previewScale) {
         this.previewScale = next;
         this.lastScaleChangeAt = frameStart;
@@ -972,6 +1070,7 @@ class PlaybackEngine {
     usePlayback.getState().setPlaying(true);
     // v9.4.1: liga o relógio de parede a partir daqui
     this.anchorClock(from, performance.now());
+    this.renderIntervalAvg = 0; // amostra nova a cada play (sem resíduo da sessão anterior)
     this.stallSince = 0;
     this.stallReleased = false;
     this.dirty = true;
