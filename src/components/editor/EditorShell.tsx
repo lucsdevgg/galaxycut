@@ -400,7 +400,9 @@ export function EditorShell({ onExit }: { onExit: () => void }) {
       <h1 className="sr-only">{projectName ? `GalaxyCut — ${projectName}` : "GalaxyCut"}</h1>
       <TopBar onExport={() => setExportOpen(true)} onExit={onExit} />
       <main className="min-h-0 flex-1">{editor}</main>
-      <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
+      {/* perf: fechado NÃO monta — ele assina o playhead e re-renderizava
+          a cada frame do play mesmo invisível (e o chunk só baixa ao abrir) */}
+      {exportOpen && <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />}
       <TransformVoiceDialog open={transformOpen} onOpenChange={setTransformOpen} />
       <TrimDialog />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onRun={runCommand} hasClip={hasClip} />
