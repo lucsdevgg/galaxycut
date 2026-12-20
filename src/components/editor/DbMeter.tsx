@@ -56,12 +56,20 @@ export function DbMeter({
   const t = useT();
 
   useEffect(() => {
-    let raf = 0;
+    // perf: medidor a ~15Hz por timer (não precisa de vsync) — antes era
+    // um rAF eterno escrevendo width/left/texto no DOM a cada frame da
+    // tela (90/120Hz no tablet), disputando com o desenho do preview.
+    let timer = 0;
     let peakPct = 0;
     let peakHold = 0;
     let lastT = -1;
     let cachedLevel = 0;
     let buf: Uint8Array<ArrayBuffer> | null = null;
+    let lastTickAt = 0;
+    let lastFill = "";
+    let lastPeak = "";
+    let lastNum = "";
+    let lastDbRound = Number.NaN;
 
     const loop = () => {
       let level = 0;
@@ -91,24 +99,35 @@ export function DbMeter({
       }
       const db = level > 0.00001 ? 20 * Math.log10(level) : MIN_DB;
       const pct = dbToPct(db);
+      const now = performance.now();
+      const dtMs = lastTickAt ? now - lastTickAt : 66;
+      lastTickAt = now;
       // pico com retenção (~0.9s) e decaimento suave, igual OBS
+      // (decaimento proporcional ao tempo — a 15Hz o passo é maior)
       if (pct >= peakPct) {
         peakPct = pct;
-        peakHold = performance.now();
-      } else if (performance.now() - peakHold > 900) {
-        peakPct = Math.max(pct, peakPct - 0.7);
+        peakHold = now;
+      } else if (now - peakHold > 900) {
+        peakPct = Math.max(pct, peakPct - 0.7 * (dtMs / 16.7));
       }
-      if (fillRef.current) fillRef.current.style.width = `${pct}%`;
-      if (peakRef.current) peakRef.current.style.left = `${peakPct}%`;
-      if (numRef.current) numRef.current.textContent = `${fmtDb(db)} dB`;
-      if (hostRef.current) {
+      // escrita no DOM só quando o valor exibido muda; preenchimento por
+      // transform (compositor) em vez de width (layout/pintura)
+      const fill = `scaleX(${(pct / 100).toFixed(3)})`;
+      if (fillRef.current && fill !== lastFill) { fillRef.current.style.transform = fill; lastFill = fill; }
+      const peak = `${peakPct.toFixed(1)}%`;
+      if (peakRef.current && peak !== lastPeak) { peakRef.current.style.left = peak; lastPeak = peak; }
+      const num = `${fmtDb(db)} dB`;
+      if (numRef.current && num !== lastNum) { numRef.current.textContent = num; lastNum = num; }
+      const dbRound = Math.round(db);
+      if (hostRef.current && dbRound !== lastDbRound) {
+        lastDbRound = dbRound;
         hostRef.current.title = db > MIN_DB ? `Som neste ponto: ${fmtDb(db)} dB` : "Silêncio nesta parte";
-        hostRef.current.setAttribute("aria-valuenow", String(Math.round(db)));
+        hostRef.current.setAttribute("aria-valuenow", String(dbRound));
       }
-      raf = requestAnimationFrame(loop);
+      timer = window.setTimeout(loop, 66); // ~15Hz
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    timer = window.setTimeout(loop, 0);
+    return () => window.clearTimeout(timer);
   }, [mode, analyser, getLevel]);
 
   return (
@@ -129,9 +148,9 @@ export function DbMeter({
           {/* preenchimento atual */}
           <div
             ref={fillRef}
-            className="absolute inset-y-0 left-0"
+            className="absolute inset-y-0 left-0 w-full origin-left"
             style={{
-              width: "0%",
+              transform: "scaleX(0)",
               background: `linear-gradient(to right,
                 var(--gc-accent) 0%, var(--gc-accent) ${dbToPct(-18)}%,
                 #EAB308 ${dbToPct(-18)}%, #EAB308 ${dbToPct(-6)}%,
