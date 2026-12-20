@@ -1413,9 +1413,44 @@ function TransitionJunction({
 }
 
 function PlayheadMarker({ zoom, onScrub }: { zoom: number; onScrub: (e: React.PointerEvent) => void }) {
-  const playhead = usePlayback((s) => s.playhead);
+  // perf: sem assinatura React do playhead — a posição vai direto pro DOM
+  // via transform (compositor) numa assinatura do store. Antes: re-render
+  // deste componente a cada frame + `left` (layout) com sombra repintando.
+  const hostRef = useRef<HTMLDivElement>(null);
+  const sliderRef = useRef<HTMLDivElement>(null);
   const duration = usePlayback((s) => s.duration);
+
+  useEffect(() => {
+    let lastAriaAt = 0;
+    const apply = (playhead: number, dur: number) => {
+      const el = hostRef.current;
+      if (el) el.style.transform = `translate3d(${headerW() + playhead * zoom}px, 0, 0)`;
+      // aria a no máximo ~4Hz (leitor de tela não precisa de 30 valores/s)
+      const now = performance.now();
+      const slider = sliderRef.current;
+      if (slider && now - lastAriaAt > 250) {
+        lastAriaAt = now;
+        slider.setAttribute("aria-valuenow", String(Math.round(Math.min(playhead, dur) * 100) / 100));
+        slider.setAttribute("aria-valuetext", `${fmtTime(playhead)} / ${fmtTime(dur)}`);
+      }
+    };
+    const st = usePlayback.getState();
+    apply(st.playhead, st.duration);
+    const unsub = usePlayback.subscribe((s) => apply(s.playhead, s.duration));
+    // headerW() depende da largura da janela — reaplica ao redimensionar
+    const onResize = () => {
+      const s = usePlayback.getState();
+      apply(s.playhead, s.duration);
+    };
+    addEventListener("resize", onResize);
+    return () => {
+      unsub();
+      removeEventListener("resize", onResize);
+    };
+  }, [zoom]);
+
   const onKeyDown = (e: React.KeyboardEvent) => {
+    const { playhead, duration: dur } = usePlayback.getState();
     const step = e.shiftKey ? 10 : 1;
     let next: number | null = null;
     if (e.key === "ArrowRight" || e.key === "ArrowUp") next = playhead + step;
@@ -1423,22 +1458,23 @@ function PlayheadMarker({ zoom, onScrub }: { zoom: number; onScrub: (e: React.Po
     else if (e.key === "PageUp") next = playhead + 10;
     else if (e.key === "PageDown") next = playhead - 10;
     else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = duration;
+    else if (e.key === "End") next = dur;
     if (next === null) return;
     e.preventDefault();
     e.stopPropagation();
-    engine.seek(Math.max(0, Math.min(duration, next)));
+    engine.seek(Math.max(0, Math.min(dur, next)));
   };
   return (
     <div
-      className="pointer-events-none absolute inset-y-0 z-30 w-0"
-      style={{ left: headerW() + playhead * zoom }}
+      ref={hostRef}
+      className="pointer-events-none absolute inset-y-0 left-0 z-30 w-0 will-change-transform"
     >
       <div className="absolute inset-y-0 w-[2px] -translate-x-1/2 bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.7)]" aria-hidden />
       <div className="gc-playhead-knob absolute -top-0 left-0 h-3.5 w-3 -translate-x-1/2 rounded-b-[3px] bg-red-500" style={{ clipPath: "polygon(0 0, 100% 0, 100% 45%, 50% 100%, 0 45%)" }} aria-hidden />
       {/* alça invisível grande pra pegar a agulha com o dedo (só no topo,
           não rouba o arraste dos clipes embaixo) */}
       <div
+        ref={sliderRef}
         data-no-marquee
         role="slider"
         tabIndex={0}
@@ -1446,8 +1482,8 @@ function PlayheadMarker({ zoom, onScrub }: { zoom: number; onScrub: (e: React.Po
         aria-orientation="horizontal"
         aria-valuemin={0}
         aria-valuemax={Math.round(duration * 100) / 100}
-        aria-valuenow={Math.round(Math.min(playhead, duration) * 100) / 100}
-        aria-valuetext={`${fmtTime(playhead)} / ${fmtTime(duration)}`}
+        aria-valuenow={0}
+        aria-valuetext={`${fmtTime(0)} / ${fmtTime(duration)}`}
         className="pointer-events-auto absolute -top-1 left-0 h-12 w-10 -translate-x-1/2 cursor-ew-resize touch-none rounded outline-none focus-visible:outline-2 focus-visible:outline-red-400"
         onPointerDown={(e) => { e.stopPropagation(); onScrub(e); }}
         onKeyDown={onKeyDown}
