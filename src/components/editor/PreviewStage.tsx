@@ -167,12 +167,93 @@ interface Guides {
 }
 const NO_GUIDES: Guides = { v: null, h: null };
 
+/** Controles de keyframe da toolbar — folha que assina o playhead sozinha
+ *  (re-renderiza só estes 3 botõezinhos por frame, não o PreviewStage). */
+function KeyframeControls({ selected }: { selected: Clip }) {
+  const playhead = usePlayback((s) => s.playhead);
+  const t = useT();
+  const isInsideClip = playhead >= selected.start - 0.001 && playhead <= selected.start + selected.duration + 0.001;
+  const tRel = Math.max(0, Math.min(selected.duration, playhead - selected.start));
+  const kfs = (selected.keyframes || []).slice().sort((a, b) => a.time - b.time);
+  const currentKf = kfs.find((k) => Math.abs(k.time - tRel) < 0.08) ?? null;
+  const prevKf = kfs.filter((k) => k.time < tRel - 0.08).pop() ?? null;
+  const nextKf = kfs.filter((k) => k.time > tRel + 0.08)[0] ?? null;
+
+  const toggleKeyframeAtPlayhead = () => {
+    if (!isInsideClip) {
+      toast.info(tr("msg.keyframeNeedPlayhead"));
+      return;
+    }
+    const st = useProject.getState();
+    if (currentKf) {
+      st.deleteKeyframe(selected.id, currentKf.id);
+      toast.success(tr("msg.keyframeRemoved"));
+    } else {
+      st.addOrUpdateKeyframe(selected.id, tRel, {
+        x: selected.x,
+        y: selected.y,
+        scale: selected.scale,
+        rotation: selected.rotation,
+        opacity: selected.opacity,
+      });
+      toast.success(tr("msg.keyframeMarked"));
+    }
+    engine.markDirty();
+  };
+
+  return (
+    <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[#2a3546] bg-[#121722] p-0.5" data-gc-keepedit>
+      <button
+        type="button"
+        onClick={() => prevKf && engine.seek(selected.start + prevKf.time)}
+        disabled={!prevKf}
+        className="flex h-5 w-5 items-center justify-center text-zinc-400 hover:text-amber-300 disabled:opacity-25 transition"
+        title={t("a11y.kfPrev")}
+        aria-label={t("a11y.kfPrev")}
+      >
+        <ChevronLeft className="h-3 w-3" />
+      </button>
+      <button
+        type="button"
+        onClick={toggleKeyframeAtPlayhead}
+        className={`flex h-5 items-center gap-1 rounded px-1.5 text-[9px] font-medium transition ${
+          currentKf
+            ? "bg-amber-500 text-black shadow-[0_0_6px_rgba(245,158,11,0.5)] font-bold"
+            : "text-zinc-400 hover:text-amber-300 hover:bg-amber-500/10"
+        }`}
+        title={currentKf ? t("a11y.kfRemove") : t("a11y.kfAdd")}
+        aria-label={currentKf ? t("a11y.kfRemove") : t("a11y.kfAdd")}
+        aria-pressed={!!currentKf}
+      >
+        <Diamond className={`h-2.5 w-2.5 ${currentKf ? "fill-current" : ""}`} />
+        <span className="hidden lg:inline">{currentKf ? "◆ Ativo" : "+ ◆"}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => nextKf && engine.seek(selected.start + nextKf.time)}
+        disabled={!nextKf}
+        className="flex h-5 w-5 items-center justify-center text-zinc-400 hover:text-amber-300 disabled:opacity-25 transition"
+        title={t("a11y.kfNext")}
+        aria-label={t("a11y.kfNext")}
+      >
+        <ChevronRight className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}
+
 export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCanvasElement | null> }) {
   const project = useProject((s) => s.project);
   const duration = usePlayback((s) => s.duration);
   const selectedId = useProject((s) => s.selectedId);
   const selected = useProject((s) => s.clips.find((c) => c.id === s.selectedId));
-  const playhead = usePlayback((s) => s.playhead);
+  // perf: o PreviewStage NÃO assina o playhead — antes cada frame do play
+  // re-renderizava o palco inteiro (canvas, toolbar, alças). Quem precisa
+  // do tempo são folhas pequenas (TimeDisplay, KeyframeControls); aqui só
+  // o booleano "selecionado ativo agora", que muda ao entrar/sair do clipe.
+  const activeNow = usePlayback(
+    (s) => !!selected && selected.start <= s.playhead + 0.0001 && selected.start + selected.duration > s.playhead - 0.0001
+  );
   const magnet = useSettings((s) => s.magnetMove);
   const [safeZone, setSafeZone] = useState<string>(() => { try { return localStorage.getItem("galaxycut_safe_zone") || "off"; } catch { return "off"; } });
   const cycleSafeZone = () => { const order = ["off","tiktok","reels","shorts","general"]; const next = order[(order.indexOf(safeZone)+1)%order.length]; setSafeZone(next); try { localStorage.setItem("galaxycut_safe_zone", next); } catch {} };
@@ -190,42 +271,6 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
     if (canvasRef.current) engine.bind(canvasRef.current);
   }, []);
 
-  // Informações de Keyframes do clipe selecionado
-  const isInsideClip = !!selected && playhead >= selected.start - 0.001 && playhead <= selected.start + selected.duration + 0.001;
-  const tRel = selected ? Math.max(0, Math.min(selected.duration, playhead - selected.start)) : 0;
-  const kfs = (selected?.keyframes || []).slice().sort((a, b) => a.time - b.time);
-  const currentKf = selected ? kfs.find((k) => Math.abs(k.time - tRel) < 0.08) : null;
-  const prevKf = selected ? kfs.filter((k) => k.time < tRel - 0.08).pop() : null;
-  const nextKf = selected ? kfs.filter((k) => k.time > tRel + 0.08)[0] : null;
-
-  const jumpToKf = (time: number) => {
-    if (!selected) return;
-    engine.seek(selected.start + time);
-  };
-
-  const toggleKeyframeAtPlayhead = () => {
-    if (!selected || !isInsideClip) {
-      toast.info(tr("msg.keyframeNeedPlayhead"));
-      return;
-    }
-    const addOrUpdateKeyframe = useProject.getState().addOrUpdateKeyframe;
-    const deleteKeyframe = useProject.getState().deleteKeyframe;
-    if (currentKf) {
-      deleteKeyframe(selected.id, currentKf.id);
-      toast.success(tr("msg.keyframeRemoved"));
-    } else {
-      addOrUpdateKeyframe(selected.id, tRel, {
-        x: selected.x,
-        y: selected.y,
-        scale: selected.scale,
-        rotation: selected.rotation,
-        opacity: selected.opacity,
-      });
-      toast.success(tr("msg.keyframeMarked"));
-    }
-    engine.markDirty();
-  };
-
   // trocou a seleção pela timeline? o modo de edição aqui só liga clicando na
   // prévia (padrão React de ajustar state quando uma "prop" muda — sem effect)
   const [prevSelected, setPrevSelected] = useState(selectedId);
@@ -237,10 +282,6 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
   const aspect = `${project.width}×${project.height}`;
   // dá pra arrastar texto/vídeo/imagem selecionado (legendas: todas juntas, salvo trava)
   const draggable = !!selected && (selected.kind === "text" || selected.kind === "video" || selected.kind === "image");
-
-  // o clipe selecionado tá ativo na posição da seta? (as alças só fazem sentido aí)
-  const activeNow =
-    !!selected && selected.start <= playhead + 0.0001 && selected.start + selected.duration > playhead - 0.0001;
 
   // ---- geometria das alças (espaço do projeto → pixels da tela) ----
   const el = selected ? engine.getElement(selected.id) : undefined;
@@ -264,7 +305,8 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
     const { clips, tracks } = st;
     const W = project.width;
     const H = project.height;
-    const at = (c: Clip) => c.start <= playhead + 0.0001 && c.start + c.duration > playhead - 0.0001;
+    const ph = usePlayback.getState().playhead;
+    const at = (c: Clip) => c.start <= ph + 0.0001 && c.start + c.duration > ph - 0.0001;
 
     // texto por cima de tudo
     const textTrack = tracks.find((tr) => tr.kind === "text" && !tr.hidden);
@@ -387,7 +429,7 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
       if (!cur) return;
       const cX = b.left + (cx / project.width) * b.width;
       const cY = b.top + (cy / project.height) * b.height;
-      const curRel = Math.max(0, Math.min(cur.duration, playhead - cur.start));
+      const curRel = Math.max(0, Math.min(cur.duration, usePlayback.getState().playhead - cur.start));
       const hasKfs = (cur.keyframes && cur.keyframes.length > 0);
 
       if (mode === "scale") {
@@ -465,7 +507,7 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
         ? snapMove(clip, box, rawX, rawY)
         : { x: rawX, y: rawY, guides: NO_GUIDES };
       const st = useProject.getState();
-      const curRel = Math.max(0, Math.min(clip.duration, playhead - clip.start));
+      const curRel = Math.max(0, Math.min(clip.duration, usePlayback.getState().playhead - clip.start));
       const hasKfs = (clip.keyframes && clip.keyframes.length > 0);
       if (hasKfs) {
         st.addOrUpdateKeyframe(clip.id, curRel, { x: snap.x, y: snap.y });
@@ -699,46 +741,8 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
               <span className="hidden lg:inline">{t("pv.magnet")}</span>
             </button>
           )}
-          {/* Keyframes */}
-          {selected && selected.kind !== "audio" && (
-            <div className="ml-1 flex items-center gap-0.5 rounded-md border border-[#2a3546] bg-[#121722] p-0.5" data-gc-keepedit>
-              <button
-                type="button"
-                onClick={() => prevKf && jumpToKf(prevKf.time)}
-                disabled={!prevKf}
-                className="flex h-5 w-5 items-center justify-center text-zinc-400 hover:text-amber-300 disabled:opacity-25 transition"
-                title={t("a11y.kfPrev")}
-                aria-label={t("a11y.kfPrev")}
-              >
-                <ChevronLeft className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={toggleKeyframeAtPlayhead}
-                className={`flex h-5 items-center gap-1 rounded px-1.5 text-[9px] font-medium transition ${
-                  currentKf
-                    ? "bg-amber-500 text-black shadow-[0_0_6px_rgba(245,158,11,0.5)] font-bold"
-                    : "text-zinc-400 hover:text-amber-300 hover:bg-amber-500/10"
-                }`}
-                title={currentKf ? t("a11y.kfRemove") : t("a11y.kfAdd")}
-                aria-label={currentKf ? t("a11y.kfRemove") : t("a11y.kfAdd")}
-                aria-pressed={!!currentKf}
-              >
-                <Diamond className={`h-2.5 w-2.5 ${currentKf ? "fill-current" : ""}`} />
-                <span className="hidden lg:inline">{currentKf ? "◆ Ativo" : "+ ◆"}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => nextKf && jumpToKf(nextKf.time)}
-                disabled={!nextKf}
-                className="flex h-5 w-5 items-center justify-center text-zinc-400 hover:text-amber-300 disabled:opacity-25 transition"
-                title={t("a11y.kfNext")}
-                aria-label={t("a11y.kfNext")}
-              >
-                <ChevronRight className="h-3 w-3" />
-              </button>
-            </div>
-          )}
+          {/* Keyframes (folha própria: assina o playhead sem re-renderizar o palco) */}
+          {selected && selected.kind !== "audio" && <KeyframeControls selected={selected} />}
         </div>
 
         <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
@@ -758,41 +762,55 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
 }
 
 // ---------- v9.4: selo de "preparando mídia" (play esperando o buffer) ----------
+// perf: sem rAF eterno. Ocioso, só uma checagem barata a cada 250ms (dois
+// getState + booleano — prepareProgress, que varre os clipes, só roda
+// enquanto há espera de verdade); pendente, atualiza a % a 10Hz; o flash
+// de "pronto" só aparece se houve espera (antes piscava até ao abrir).
 function PrepBadge() {
   const t = useT();
   const hostRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const txtRef = useRef<HTMLSpanElement>(null);
   useEffect(() => {
-    let raf = 0;
-    let readyShownAt = 0;
-    const loop = () => {
+    let timer = 0;
+    let wasPending = false;
+    let readyUntil = 0;
+    let lastOpacity = "";
+    let lastText = "";
+    let lastWidth = "";
+    const paint = (opacity: string, text: string, width: string) => {
       const el = hostRef.current;
-      if (el) {
-        const pending = engine.isPrepending() && !usePlayback.getState().playing;
-        const p = engine.prepareProgress();
-        if (pending) {
-          el.style.opacity = "1";
-          if (txtRef.current) {
-            txtRef.current.textContent =
-              p !== null ? t("pv.preparing", { n: Math.round(p * 100) }) : t("pv.preparingNoPct");
-          }
-          if (barRef.current) barRef.current.style.width = `${Math.round((p ?? 0.05) * 100)}%`;
-          readyShownAt = 0;
-        } else if (readyShownAt === 0) {
-          // flash rápido de "pronto" quando a espera acaba
-          readyShownAt = performance.now();
-          el.style.opacity = "1";
-          if (txtRef.current) txtRef.current.textContent = t("pv.ready");
-          if (barRef.current) barRef.current.style.width = "100%";
-        } else if (performance.now() - readyShownAt > 1100) {
-          el.style.opacity = "0";
-        }
-      }
-      raf = requestAnimationFrame(loop);
+      if (!el) return;
+      if (opacity !== lastOpacity) { el.style.opacity = opacity; lastOpacity = opacity; }
+      if (txtRef.current && text !== lastText) { txtRef.current.textContent = text; lastText = text; }
+      if (barRef.current && width !== lastWidth) { barRef.current.style.width = width; lastWidth = width; }
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    const tick = () => {
+      const pending = engine.isPrepending() && !usePlayback.getState().playing;
+      let delay = 250;
+      if (pending) {
+        wasPending = true;
+        const p = engine.prepareProgress();
+        paint(
+          "1",
+          p !== null ? t("pv.preparing", { n: Math.round(p * 100) }) : t("pv.preparingNoPct"),
+          `${Math.round((p ?? 0.05) * 100)}%`
+        );
+        delay = 100;
+      } else if (wasPending) {
+        // a espera acabou: flash rápido de "pronto"
+        wasPending = false;
+        readyUntil = performance.now() + 1100;
+        paint("1", t("pv.ready"), "100%");
+        delay = 1100;
+      } else if (readyUntil && performance.now() >= readyUntil) {
+        readyUntil = 0;
+        paint("0", lastText, lastWidth);
+      }
+      timer = window.setTimeout(tick, delay);
+    };
+    timer = window.setTimeout(tick, 250);
+    return () => window.clearTimeout(timer);
   }, [t]);
   return (
     <div
