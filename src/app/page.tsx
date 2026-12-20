@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import dynamic from "next/dynamic";
+import { useSettings } from "@/lib/editor/settings";
 const GalaxyIntro = dynamic(() => import("@/components/intro/GalaxyIntro").then((m) => m.GalaxyIntro), { ssr: false });
 const LanguageMenu = dynamic(() => import("@/components/intro/LanguageMenu").then((m) => m.LanguageMenu), { ssr: false });
 
@@ -21,7 +22,7 @@ export default function Page() {
   // Intro v3 repete em TODA entrada (pedido do Lucas); Skip/Esc saem na
   // hora e o app carrega por baixo, direto na tela do app — sem menu de
   // idioma depois da intro (o app já tem a tela de idioma).
-  const [introDone, setIntroDone] = useState(false);
+  const [introDone, setIntroDone] = useState(() => !useSettings.getState().introEnabled);
   const finishIntro = () => setIntroDone(true);
   return (
     <>
