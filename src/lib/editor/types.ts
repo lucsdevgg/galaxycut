@@ -1,6 +1,8 @@
 // GalaxyCut — tipos do projeto de edição
 import type { VoiceFxId, VoiceFxParams } from "./voiceFx";
 import type { ChromaKeyParams } from "./chromaKey";
+import type { ColorGrade } from "./colorGrade";
+export type { ColorGrade, HslRange, HslAdjust, LutData } from "./colorGrade";
 export type { ChromaKeyParams } from "./chromaKey";
 import { trimmedTimeMap, type SpeedCurvePoint } from "./timeMap";
 export type { SpeedCurvePoint } from "./timeMap";
@@ -593,6 +595,8 @@ export interface Clip {
   mask?: ClipMask;
   /** Fase 2: chroma key (cor/tolerância/suavidade/spill) */
   chromaKey?: ChromaKeyParams;
+  /** Fase 3: temperatura/tint/exposição/vibrance/HSL/LUT .cube */
+  colorGrade?: ColorGrade;
   volumeEnvelope?: VolumePoint[];
   duckUnderVoice?: boolean;
 }
@@ -1080,6 +1084,9 @@ export function cloneClip(c: Clip, patch: Partial<Clip> = {}): Clip {
     crop: merged.crop ? { ...merged.crop } : undefined,
     mask: merged.mask ? { ...merged.mask } : undefined,
     chromaKey: merged.chromaKey ? { ...merged.chromaKey } : undefined,
+    colorGrade: merged.colorGrade ? { ...merged.colorGrade,
+      hsl: merged.colorGrade.hsl ? Object.fromEntries(Object.entries(merged.colorGrade.hsl).map(([k, v]) => [k, v ? { ...v } : v])) : undefined,
+      lut: merged.colorGrade.lut ? { ...merged.colorGrade.lut, data: [...merged.colorGrade.lut.data] } : undefined } : undefined,
     volumeEnvelope: merged.volumeEnvelope?.map((v) => ({ ...v })),
     speedCurve: merged.speedCurve?.map((pt) => ({ ...pt })),
     text: merged.text ? { ...merged.text, words: merged.text.words?.map((w) => ({ ...w })) } : undefined,
