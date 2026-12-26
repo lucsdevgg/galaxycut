@@ -13,6 +13,7 @@ import { drawFrame } from "./render";
 import { Clip, ProjectMeta, clipEnd, fmtSrtTime } from "./types";
 import { GIFEncoder, quantize, applyPalette } from "gifenc";
 import { exportOffline, offlineSupported, OfflineProgressInfo, renderAudioMix } from "./exportEngine";
+import { sourceTimeAt } from "./timeMap";
 
 // C-01: só formatos que o projeto realmente gera. MP3/MOV/MKV/AVI saíram —
 // eram contêiner renomeado (WAV dentro de .mp3, MP4 dentro de .mov, WebM
@@ -278,6 +279,41 @@ export async function exportGif(
 
   for (let i = 0; i < total; i++) {
     const t = Math.min(duration, i * frameGap);
+    // Fase 1: posiciona cada vídeo ativo no quadro EXATO do mapa de tempo
+    // (curva/reverso/freeze) e espera o seek — antes o GIF desenhava o
+    // quadro que o elemento do preview tivesse por acaso. Limite honesto:
+    // dois clipes do MESMO arquivo sobrepostos dividem o elemento do
+    // preview, então o último seek vence (o export MP4/WebM usa pool
+    // dedicado e não tem esse limite).
+    const seeks: Promise<void>[] = [];
+    for (const c of clips) {
+      if (c.kind !== "video" || c.videoHidden) continue;
+      if (c.start > t + 0.0001 || c.start + c.duration <= t - 0.0001) continue;
+      const el = engine.getElement(c.id);
+      if (!(el instanceof HTMLVideoElement)) continue;
+      const target = sourceTimeAt(c, t - c.start);
+      if (Math.abs(el.currentTime - target) < 0.002 && el.readyState >= 2) continue;
+      seeks.push(
+        new Promise<void>((resolve) => {
+          let done = false;
+          const fin = () => {
+            if (done) return;
+            done = true;
+            el.removeEventListener("seeked", fin);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(fin, 4000); // seek travado não trava o GIF
+          el.addEventListener("seeked", fin, { once: true });
+          try {
+            el.currentTime = target;
+          } catch {
+            fin();
+          }
+        })
+      );
+    }
+    if (seeks.length) await Promise.all(seeks);
     drawFrame(ctx, { ...project, width: gw, height: gh }, tracks, clips, t, { getElement: (id) => engine.getElement(id) });
     const { data, width, height } = ctx.getImageData(0, 0, gw, gh);
     const palette = quantize(data, 256);

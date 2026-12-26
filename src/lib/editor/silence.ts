@@ -2,6 +2,7 @@
 "use client";
 
 import { decodeAudioOf } from "./wav";
+import { isFreezeClip, relAtSource, type SpeedCurvePoint } from "./timeMap";
 
 export interface SilenceSpan {
   start: number; // segundos NO ARQUIVO de origem
@@ -106,22 +107,42 @@ export function analyzeSilence(
 /** Converte trechos (tempo do ARQUIVO) → tempo da TIMELINE dentro de um clipe. */
 export function spansToTimeline(
   spans: SilenceSpan[],
-  clip: { start: number; duration: number; inPoint: number; speed: number }
+  clip: {
+    start: number;
+    duration: number;
+    inPoint: number;
+    outPoint?: number;
+    speed: number;
+    speedCurve?: SpeedCurvePoint[];
+    reversed?: boolean;
+  }
 ): { a: number; b: number }[] {
-  const speed = clip.speed || 1;
-  const srcFrom = clip.inPoint;
-  const srcTo = clip.inPoint + clip.duration * speed;
+  // Fase 1: freeze não consome fonte — nenhum trecho de silêncio mora nele
+  if (isFreezeClip({ speed: clip.speed, inPoint: clip.inPoint, outPoint: clip.outPoint ?? clip.inPoint })) return [];
+  const full = {
+    inPoint: clip.inPoint,
+    // clipe antigo sem outPoint: trecho = duration*speed (fórmula antiga)
+    outPoint: clip.outPoint && clip.outPoint > clip.inPoint ? clip.outPoint : clip.inPoint + clip.duration * (clip.speed || 1),
+    duration: clip.duration,
+    speed: clip.speed,
+    speedCurve: clip.speedCurve,
+    reversed: clip.reversed,
+  };
   const out: { a: number; b: number }[] = [];
   for (const sp of spans) {
-    const a = Math.max(srcFrom, sp.start);
-    const b = Math.min(srcTo, sp.end);
+    const a = Math.max(full.inPoint, sp.start);
+    const b = Math.min(full.outPoint, sp.end);
+    if (b <= a) continue;
+    // mapa de tempo decide onde o trecho cai (curva estica/encolhe,
+    // reverso inverte a ordem das pontas)
+    const ra = relAtSource(full, a);
+    const rb = relAtSource(full, b);
+    const lo = Math.min(ra, rb);
+    const hi = Math.max(ra, rb);
     // M-10: o limiar é no tempo da TIMELINE — trecho curto na fonte com
     // speed baixa é longo na tela e não pode sumir
-    if ((b - a) / speed < 0.08) continue;
-    out.push({
-      a: clip.start + (a - srcFrom) / speed,
-      b: clip.start + (b - srcFrom) / speed,
-    });
+    if (hi - lo < 0.08) continue;
+    out.push({ a: clip.start + lo, b: clip.start + hi });
   }
-  return out;
+  return out.sort((x, y) => x.a - y.a);
 }

@@ -16,6 +16,7 @@ import { useSettings, PLAYHEAD_MODES, PlayheadMode } from "@/lib/editor/settings
 import { useComboLabel } from "@/lib/editor/shortcuts";
 import { engine } from "@/lib/editor/playback";
 import { Clip, Track, TRANSITIONS, TransitionType, aspectDiff, clipEnd, DEFAULT_AUDIO_FILTERS, fmtTime, retimeClipContent, sliceClip } from "@/lib/editor/types";
+import { hasSpeedCurve, isFreezeClip, sourceTimeAt, trimBoundsRel, trimmedTimeMap } from "@/lib/editor/timeMap";
 import { toast } from "sonner";
 import { registry } from "@/lib/editor/media";
 import { gcDrag } from "@/lib/editor/dnd";
@@ -33,6 +34,7 @@ import {
   ArrowUpDown, Plus, Scissors as ScissorsIcon, ClipboardPaste, AudioLines, ArrowRightFromLine,
   AudioWaveform, UnfoldHorizontal, ArrowLeftToLine, AudioLines as AudioLinesIcon, Wand2, Eraser,
   Combine, ListChecks, X, MonitorPlay, Sparkles, MoreHorizontal,
+  Snowflake, Spline, Rewind,
 } from "lucide-react";
 
 const headerW = () =>
@@ -164,9 +166,15 @@ function startClipDrag(
       }
     } else if (mode === "left") {
       const dx = dragDxPx() / zoom;
+      // Fase 1: limite de fonte pelo mapa de tempo (curva/reverso/freeze —
+      // freeze estende livre, reverso estende pro outro lado da fonte)
+      const mediaL = pbs.media.find((x) => x.id === clip.mediaId);
+      const boundsL = trimBoundsRel(clip, mediaL?.duration ?? Infinity);
+      const minStart = clip.kind === "video" || clip.kind === "audio"
+        ? Math.max(0, orig.start + boundsL.minRel)
+        : 0;
       let ns = Math.min(orig.start + dx, orig.start + orig.duration - 0.1);
-      ns = Math.max(ns, 0);
-      if (clip.kind === "video" || clip.kind === "audio") ns = Math.max(ns, orig.start - orig.inPoint / (clip.speed || 1));
+      ns = Math.max(ns, minStart);
       ns = Math.max(
         ns,
         ...pbs.clips
@@ -179,21 +187,22 @@ function startClipDrag(
       // mínimo de 0,1s e inPoint ≥ 0 valem mesmo com ímã)
       ns = Math.max(
         Math.min(snappedL.t, orig.start + orig.duration - 0.1),
-        0,
+        minStart,
         ...pbs.clips
           .filter((c) => c.trackId === orig.trackId && c.id !== clip.id && clipEnd(c) <= orig.start + 0.001)
           .map(clipEnd)
       );
-      if (clip.kind === "video" || clip.kind === "audio") ns = Math.max(ns, orig.start - orig.inPoint / (clip.speed || 1));
       setSnapX(snappedL.hit && Math.abs(ns - snappedL.t) < 0.001 ? ns * zoom : null);
       const d = ns - orig.start;
+      const tmL = trimmedTimeMap(clip, d, orig.duration);
       useProject.getState().updateClip(
         clip.id,
         {
           start: ns,
           duration: orig.duration - d,
-          inPoint: Math.max(0, orig.inPoint + d * (clip.speed || 1)),
-          outPoint: orig.inPoint + orig.duration * (clip.speed || 1),
+          inPoint: Math.max(0, tmL.inPoint),
+          outPoint: Math.max(0, tmL.outPoint),
+          speedCurve: tmL.speedCurve,
           ...retimeClipContent(clip, d),
         },
         { history: false }
@@ -202,8 +211,13 @@ function startClipDrag(
       const m = pbs.media.find((x) => x.id === clip.mediaId);
       const srcDur = m?.duration ?? Infinity;
       const dx = dragDxPx() / zoom;
+      // Fase 1: limite de fonte pelo mapa de tempo (curva/reverso/freeze)
+      const boundsR = trimBoundsRel(clip, srcDur);
+      const maxEnd = clip.kind === "video" || clip.kind === "audio"
+        ? orig.start + boundsR.maxRel
+        : Infinity;
       let ne = Math.max(orig.start + orig.duration + dx, orig.start + 0.1);
-      if (clip.kind === "video" || clip.kind === "audio") ne = Math.min(ne, orig.start + (srcDur - orig.inPoint) / (clip.speed || 1));
+      ne = Math.min(ne, maxEnd);
       const nextStart = Math.min(
         ...pbs.clips.filter((c) => c.trackId === orig.trackId && c.id !== clip.id && c.start >= (orig.start + orig.duration) - 0.001).map((c) => c.start),
         Infinity
@@ -211,15 +225,17 @@ function startClipDrag(
       ne = Math.min(ne, nextStart);
       const snappedR = snapInfoLive(ne, clip.id, zoom);
       // M-03: snap dentro dos limites (vizinho/fonte/mínimo)
-      ne = Math.max(orig.start + 0.1, Math.min(snappedR.t, nextStart));
-      if (clip.kind === "video" || clip.kind === "audio") ne = Math.min(ne, orig.start + (srcDur - orig.inPoint) / (clip.speed || 1));
+      ne = Math.max(orig.start + 0.1, Math.min(snappedR.t, nextStart, maxEnd));
       setSnapX(snappedR.hit && Math.abs(ne - snappedR.t) < 0.001 ? ne * zoom : null);
-      const sliced = sliceClip(clip, 0, ne - orig.start);
+      const sliced = sliceClip(clip, 0, Math.min(ne - orig.start, orig.duration));
+      const tmR = trimmedTimeMap(clip, 0, ne - orig.start);
       useProject.getState().updateClip(
         clip.id,
         {
           duration: ne - orig.start,
-          outPoint: Math.max(0, orig.inPoint + (ne - orig.start) * (clip.speed || 1)),
+          inPoint: Math.max(0, tmR.inPoint),
+          outPoint: Math.max(0, tmR.outPoint),
+          speedCurve: tmR.speedCurve,
           keyframes: sliced.keyframes,
           effects: sliced.effects,
           text: sliced.text,
@@ -1854,10 +1870,10 @@ function ClipContent({
         ) : (
           <TypeIcon className="h-2.5 w-2.5 text-zinc-300" />
         )}
-        <span className="truncate">
+        <span className="min-w-0 truncate">
           {missing ? "mídia ausente" : clip.kind === "text" ? (clip.text?.content ?? "Texto") : media?.name}
         </span>
-        <span className="ml-auto tabular-nums opacity-70">{(Math.round(clip.duration * 10) / 10).toFixed(1)}s</span>
+        <span className="ml-auto shrink-0 tabular-nums opacity-70">{(Math.round(clip.duration * 10) / 10).toFixed(1)}s</span>
         {clip.enhance && <Wand2 className="h-2.5 w-2.5 text-[var(--gc-accent)]" />}
         {clip.keyframes && clip.keyframes.length > 0 && (
           <span className="flex items-center gap-0.5 rounded-sm bg-amber-500/25 px-0.5 text-[8px] font-bold leading-none text-amber-300" title={tr("a11y.kfCount", { n: clip.keyframes.length })}>
@@ -1879,9 +1895,22 @@ function ClipContent({
             <Sparkles className="h-2 w-2" />fx
           </span>
         )}
-        {clip.speed !== 1 && (
-          <span className="rounded-sm bg-sky-500/20 px-0.5 text-[8px] font-bold leading-none text-sky-300" title={tr("tl.speedBadge")}>
+        {isFreezeClip(clip) ? (
+          <span className="flex shrink-0 items-center rounded-sm bg-cyan-500/30 px-1 py-[2px] text-cyan-100" title={tr("tl.freezeBadge")}>
+            <Snowflake className="h-2.5 w-2.5" aria-hidden />
+          </span>
+        ) : hasSpeedCurve(clip) ? (
+          <span className="flex shrink-0 items-center rounded-sm bg-violet-500/30 px-1 py-[2px] text-violet-100" title={tr("tl.curveBadge")}>
+            <Spline className="h-2.5 w-2.5" aria-hidden />
+          </span>
+        ) : clip.speed !== 1 ? (
+          <span className="shrink-0 rounded-sm bg-sky-500/25 px-1 py-[2px] text-[9px] font-bold leading-none text-sky-200" title={tr("tl.speedBadge")}>
             {clip.speed}×
+          </span>
+        ) : null}
+        {clip.reversed && (
+          <span className="flex shrink-0 items-center rounded-sm bg-orange-500/30 px-1 py-[2px] text-orange-100" title={tr("tl.reverseBadge")}>
+            <Rewind className="h-2.5 w-2.5" aria-hidden />
           </span>
         )}
         {clip.muted && <VolumeX className="h-2.5 w-2.5 text-amber-400" />}
@@ -1944,11 +1973,11 @@ function Waveform({ peaks, mediaDuration, clip, color }: { peaks: number[]; medi
     ctx.fillStyle = color ?? "rgba(251, 191, 36, 0.75)";
     const mid = h / 2;
     for (let x = 0; x < w; x++) {
-      const t = clip.inPoint + (x / w) * clip.duration * clip.speed;
+      const t = sourceTimeAt(clip, (x / w) * clip.duration);
       const idx = Math.min(peaks.length - 1, Math.max(0, Math.floor((t / mediaDuration) * peaks.length)));
       const amp = peaks[idx] * (h / 2 - 3);
       ctx.fillRect(x, mid - amp, 1, amp * 2 || 1);
     }
-  }, [peaks, mediaDuration, clip.inPoint, clip.duration, clip.speed, clip.id, color]);
+  }, [peaks, mediaDuration, clip, color]);
   return <canvas ref={ref} className="absolute inset-0 h-full w-full" />;
 }

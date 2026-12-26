@@ -15,7 +15,7 @@ import { useProject, usePlayback } from "@/lib/editor/store";
 import { useSettings } from "@/lib/editor/settings";
 import { Clip, FONTS, TextProps, TRANSITIONS, TransitionType, clipEnd, BLEND_MODES, normalizeCrop, type BlendMode, type MaskShape } from "@/lib/editor/types";
 import { FxTile } from "./FxTile";
-import { AlignLeft, AlignCenter, AlignRight, Bold, Italic, RotateCcw, Wand2, ArrowRightFromLine, Paintbrush, Pin, Sliders, Play, Ear, VenetianMask } from "lucide-react";
+import { AlignLeft, AlignCenter, AlignRight, Bold, Italic, RotateCcw, Wand2, ArrowRightFromLine, Paintbrush, Pin, Sliders, Play, Ear, VenetianMask, Gauge, Spline, Rewind, Snowflake, VolumeX } from "lucide-react";
 import { engine } from "@/lib/editor/playback";
 import { toast } from "sonner";
 import { useT } from "@/lib/editor/i18n";
@@ -24,6 +24,8 @@ import { AnimationInspector } from "./AnimationInspector";
 import { EffectsInspector } from "./EffectsInspector";
 import { AudioFiltersDialog } from "./AudioFiltersDialog";
 import { VOICE_FX, PITCH_FX, type VoiceFxId, type VoiceFxParams } from "@/lib/editor/voiceFx";
+import { SpeedCurveInspector } from "./SpeedCurveInspector";
+import { durationFor, hasSpeedCurve, isFreezeClip, normalSpeedForCurve, trimBoundsRel, trimmedTimeMap, type SpeedCurvePoint } from "@/lib/editor/timeMap";
 
 export function Inspector() {
   const t = useT();
@@ -398,9 +400,45 @@ function ClipInspector({ clip }: { clip: Clip }) {
   const thumbnail = useProject((s) => s.media.find((m) => m.id === clip.mediaId)?.thumbnail);
 
   // velocidade muda a duração mantendo o trecho da fonte
+  const frozen = isFreezeClip(clip);
+  const curveMode = hasSpeedCurve(clip);
+  // curva lembrada ao alternar Normal<->Curva (não perde o desenho)
+  const lastCurveRef = useRef<SpeedCurvePoint[] | null>(null);
+  useEffect(() => {
+    if (curveMode) lastCurveRef.current = clip.speedCurve ?? null;
+  }, [curveMode, clip.speedCurve]);
+  const mediaDuration = useProject((s) => s.media.find((m) => m.id === clip.mediaId)?.duration);
   const setSpeed = (v: number) => {
+    if (frozen) return; // slider nunca destrói um freeze frame
     const len = Math.max(0.1, (clip.outPoint - clip.inPoint) / v);
-    update({ speed: v, duration: len }, false);
+    update({ speed: v, speedCurve: undefined, duration: len }, false);
+  };
+  const setCurveMode = (on: boolean) => {
+    if (frozen) return;
+    if (on) {
+      const base = Math.max(0.1, Math.min(8, clip.speed || 1));
+      const pts = lastCurveRef.current ?? [
+        { u: 0, speed: base, easing: "easeInOut" as const },
+        { u: 0.5, speed: base, easing: "easeInOut" as const },
+        { u: 1, speed: base },
+      ];
+      update({ speedCurve: pts, duration: Math.max(0.1, durationFor({ ...clip, speedCurve: pts })) });
+    } else {
+      // volta pro Normal com a velocidade média da curva (duração não
+      // salta — média acima de 4× NÃO é clampada no teto do slider,
+      // senão a duração dobrava; ver normalSpeedForCurve)
+      const { speed, duration } = normalSpeedForCurve(clip);
+      update({ speedCurve: undefined, speed, duration });
+    }
+  };
+  const insertFreeze = () => {
+    const ph = usePlayback.getState().playhead;
+    if (useProject.getState().insertFreezeFrame(clip.id, ph)) {
+      engine.markDirty();
+      toast.success(t("ins.freezeDone"));
+    } else {
+      toast.info(t("ins.freezeNeedPlayhead"));
+    }
   };
 
   const applyStyleToAllCaptions = () => {
@@ -761,21 +799,93 @@ function ClipInspector({ clip }: { clip: Clip }) {
 
       {/* ---------- TEMPO ---------- */}
       <Section title={t("ins.time")}>
-        {isAV && (
-          <SliderRow
-            label={t("ins.speed")}
-            value={clip.speed}
-            min={0.25}
-            max={4}
-            step={0.05}
-            onChange={setSpeed}
-            fmt={(v) => `${v.toFixed(2)}×`}
-          />
+        {isAV && frozen && (
+          <p className="flex items-start gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-xs leading-relaxed text-cyan-100">
+            <Snowflake className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" aria-hidden />
+            {t("ins.frozenHint")}
+          </p>
+        )}
+        {isAV && !frozen && (
+          <>
+            {/* Fase 1: abas Normal | Curva (estilo CapCut), alvo >= 44px */}
+            <div className="grid grid-cols-2 gap-1 rounded-lg border border-[#232d3d] bg-[#0d1220] p-1" role="tablist" aria-label={t("ins.speed")}>
+              {([false, true] as const).map((curve) => (
+                <button
+                  key={String(curve)}
+                  type="button"
+                  role="tab"
+                  aria-selected={curveMode === curve}
+                  onClick={() => setCurveMode(curve)}
+                  className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-md text-[13px] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gc-accent)] ${
+                    curveMode === curve
+                      ? "bg-[var(--gc-accent)] font-bold text-black"
+                      : "font-medium text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  {curve ? <Spline className="h-4 w-4" aria-hidden /> : <Gauge className="h-4 w-4" aria-hidden />}
+                  {curve ? t("ins.speedCurve") : t("ins.speedNormal")}
+                </button>
+              ))}
+            </div>
+            {curveMode ? (
+              <SpeedCurveInspector clip={clip} update={update} />
+            ) : (
+              <>
+                <SliderRow
+                  label={t("ins.speed")}
+                  value={clip.speed}
+                  min={0.25}
+                  max={Math.max(4, clip.speed)}
+                  step={0.05}
+                  onChange={setSpeed}
+                  fmt={(v) => `${v.toFixed(2)}×`}
+                />
+                <p className="text-[12px] tabular-nums text-zinc-300">
+                  {t("ins.speedDuration", { d: clip.duration.toFixed(2) })}
+                </p>
+              </>
+            )}
+          </>
+        )}
+        {clip.kind === "video" && !frozen && (
+          <>
+            {/* linha inteira é o alvo (>= 44px); o Switch é só o visual */}
+            <button
+              type="button"
+              aria-pressed={!!clip.reversed}
+              aria-label={t("ins.reverse")}
+              onClick={() => update({ reversed: clip.reversed ? undefined : true })}
+              className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-1 py-1 text-left transition hover:bg-[#121824] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gc-accent)]"
+            >
+              <span className="min-w-0">
+                <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                  <Rewind className="h-4 w-4 shrink-0 text-orange-300" aria-hidden />
+                  {t("ins.reverse")}
+                  {clip.reversed && <VolumeX className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden />}
+                </span>
+                <span className={`block pt-0.5 text-[11px] leading-relaxed ${clip.reversed ? "text-amber-200/90" : "text-zinc-400"}`}>
+                  {t("ins.reverseHint")}
+                </span>
+              </span>
+              <span
+                aria-hidden
+                className={`flex h-6 w-11 shrink-0 items-center rounded-full px-0.5 transition-colors ${clip.reversed ? "bg-[var(--gc-accent)]" : "bg-[#2a3546]"}`}
+              >
+                <span className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${clip.reversed ? "translate-x-5" : "translate-x-0"}`} />
+              </span>
+            </button>
+            <div>
+              <Button type="button" variant="outline" size="sm" onClick={insertFreeze} className="h-11 w-full text-xs">
+                <Snowflake className="h-4 w-4 text-cyan-300" aria-hidden /> {t("ins.freezeFrame")}
+              </Button>
+              <p className="pt-1.5 text-[11px] leading-relaxed text-zinc-400">{t("ins.freezeHint")}</p>
+            </div>
+          </>
         )}
         <SliderRow label={t("ins.fadeIn")} value={clip.fadeIn} min={0} max={3} step={0.05} onChange={(v) => update({ fadeIn: v }, false)} fmt={(v) => `${v.toFixed(2)}s`} />
         <SliderRow label={t("ins.fadeOut")} value={clip.fadeOut} min={0} max={3} step={0.05} onChange={(v) => update({ fadeOut: v }, false)} fmt={(v) => `${v.toFixed(2)}s`} />
         <div className="flex items-center justify-between pt-1">
-          <Label className="text-[11px] text-zinc-400">Duração</Label>
+          <Label className="text-[11px] text-zinc-400">{t("ins.duration")}</Label>
           <Input
             type="number"
             min={0.1}
@@ -785,9 +895,21 @@ function ClipInspector({ clip }: { clip: Clip }) {
             onFocus={() => useProject.getState().pushHistory()}
             onChange={(e) => {
               const v = Number(e.target.value);
-              // M-03: duração manual sincroniza o outPoint (velocidade
-              // depois não faz a duração saltar)
-              if (!isNaN(v) && v > 0.05) update({ duration: v, outPoint: clip.inPoint + v * (clip.speed || 1) }, false);
+              if (isNaN(v) || v <= 0.05) return;
+              if (frozen) {
+                // freeze: duração é só quanto o quadro fica (fonte não anda)
+                update({ duration: v }, false);
+                return;
+              }
+              // M-03/Fase 1: duração manual sincroniza in/out pelo mapa de
+              // tempo (curva remapeada, reverso estende pro lado certo),
+              // sem passar do fim da fonte
+              const maxRel = trimBoundsRel(clip, mediaDuration ?? Infinity).maxRel;
+              const tm = trimmedTimeMap(clip, 0, Math.min(v, maxRel));
+              update(
+                { duration: tm.duration, inPoint: Math.max(0, tm.inPoint), outPoint: Math.max(0, tm.outPoint), speedCurve: tm.speedCurve },
+                false
+              );
             }}
             className="h-7 w-20 border-[#2a3546] bg-[#121722] text-right text-[11px] text-zinc-200"
           />

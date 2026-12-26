@@ -6,6 +6,7 @@
 
 import type { Clip, MediaFolder, MediaMeta, ProjectMeta, Track } from "./types";
 import { uid } from "./types";
+import { sortedCurve } from "./timeMap";
 
 export type ShareLevel = "view" | "edit" | "copy";
 
@@ -262,7 +263,20 @@ function sanitizeMedia(m: MediaMeta): MediaMeta {
 function sanitizeClip(c: Clip): Clip {
   const start = Number.isFinite(c.start) && c.start > 0 ? c.start : 0;
   const duration = Number.isFinite(c.duration) && c.duration > 0 ? Math.min(c.duration, 3600) : 1;
-  return { ...c, start, duration, trackId: typeof c.trackId === "string" ? c.trackId : "V1" };
+  const out: Clip = { ...c, start, duration, trackId: typeof c.trackId === "string" ? c.trackId : "V1" };
+  // Fase 1: curva forjada com milhares de pontos travaria a tabela de
+  // tempo de quem abre o link — saneia pro teto (downsample preservando
+  // as pontas); curva inválida/curta demais some em vez de quebrar o mapa
+  if (out.speedCurve !== undefined) {
+    if (Array.isArray(out.speedCurve)) {
+      const clean = sortedCurve(out.speedCurve.filter((pt) => pt && typeof pt === "object"));
+      out.speedCurve = clean.length >= 2 ? clean : undefined;
+    } else {
+      out.speedCurve = undefined;
+    }
+  }
+  if (out.reversed !== undefined && typeof out.reversed !== "boolean") out.reversed = undefined;
+  return out;
 }
 
 export function validateSharePayload(raw: unknown): SharePayload {

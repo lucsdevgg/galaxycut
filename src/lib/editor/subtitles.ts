@@ -6,6 +6,7 @@ import { registry } from "./media";
 import { KaraokeWord, Clip, Track } from "./types";
 import { decodeAudioOf } from "./wav";
 import { transcriptionCoverageWarning } from "./subtitleWindows";
+import { hasSpeedCurve, isFreezeClip, rateAutomationKnots, relAtSource, sourceLength } from "./timeMap";
 
 export interface SubSegment {
   start: number;
@@ -245,6 +246,10 @@ export function audibleClipsForTranscription(clips: Clip[], tracks: Track[], sel
   const audible = (c: Clip) => {
     if ((c.kind !== "video" && c.kind !== "audio") || !c.mediaId) return false;
     if (c.muted || (c.volume ?? 1) <= 0.001) return false;
+    // Fase 1: freeze e reverso são MUDOS na v1 (preview e exportação) —
+    // a transcrição ouve o mesmo: freeze vira silêncio e reverso não
+    // injeta o áudio pra frente (seria legenda de um som que não toca)
+    if (isFreezeClip(c) || c.reversed) return false;
     if (trackById.get(c.trackId)?.muted) return false;
     return true;
   };
@@ -257,6 +262,44 @@ export function audibleClipsForTranscription(clips: Clip[], tracks: Track[], sel
     c.kind === "audio" && /efeito|m[uú]sica|trilha|sfx|sound/i.test(trackById.get(c.trackId)?.name ?? "");
   const hasVoice = all.some((c) => !isMusicOrSfx(c));
   return hasVoice ? all.filter((c) => !isMusicOrSfx(c)) : all;
+}
+
+/**
+ * Plano de um clipe na transcrição, pelo mapa de tempo (Fase 1):
+ * - freeze/reverso: silêncio (regra muda v1, igual preview/exportação);
+ * - curva: nós de taxa com integral exata (rateAutomationKnots), não a
+ *   velocidade constante antiga — que dessincronizava a legenda do som;
+ * - buffer curto: consome só a fonte que existe e o relEnd diz até onde
+ *   o áudio cobre na timeline (o resto é silêncio + incomplete).
+ */
+export interface TranscriptionClipPlan {
+  silent: boolean;
+  /** offset na fonte (s) onde o áudio começa */
+  sourceOffset: number;
+  /** segundos de FONTE consumidos (duration do BufferSource) */
+  sourceDuration: number;
+  /** tempo relativo do clipe até onde há áudio */
+  relEnd: number;
+  /** nós de playbackRate (curva) — vazio = taxa constante `rate` */
+  knots: { rel: number; rate: number }[];
+  rate: number;
+}
+
+export function transcriptionClipPlan(c: Clip, bufDuration: number): TranscriptionClipPlan {
+  const silent: TranscriptionClipPlan = {
+    silent: true, sourceOffset: c.inPoint || 0, sourceDuration: 0, relEnd: 0, knots: [], rate: 1,
+  };
+  if (isFreezeClip(c) || c.reversed) return silent;
+  const available = Math.max(0, Math.min(sourceLength(c), bufDuration - (c.inPoint || 0)));
+  const relEnd = available >= sourceLength(c) - 1e-9 ? c.duration : relAtSource(c, (c.inPoint || 0) + available);
+  return {
+    silent: false,
+    sourceOffset: Math.max(0, c.inPoint || 0),
+    sourceDuration: available,
+    relEnd,
+    knots: hasSpeedCurve(c) ? rateAutomationKnots(c) : [],
+    rate: Math.abs(c.speed || 1),
+  };
 }
 
 /** Renderiza o áudio composto da timeline (todos os clipes em seus devidos pontos e velocidades) a 16 kHz mono */
@@ -276,9 +319,10 @@ export async function extractTimelinePcm16k(
   // nada (era esse o corte das legendas).
   const needByMedia = new Map<string, number>();
   for (const c of targetClips) {
-    if (!c.mediaId || c.muted) continue;
-    const speed = c.speed || 1;
-    const need = Math.max(1, c.inPoint + c.duration * speed);
+    if (!c.mediaId || c.muted || isFreezeClip(c) || c.reversed) continue;
+    // pelo mapa de tempo a fonte consumida termina no outPoint (com curva,
+    // inPoint + duration*speed constante errava o tamanho esperado)
+    const need = Math.max(1, c.outPoint || c.inPoint + c.duration * (c.speed || 1));
     needByMedia.set(c.mediaId, Math.max(needByMedia.get(c.mediaId) ?? 0, need));
   }
 
@@ -287,7 +331,7 @@ export async function extractTimelinePcm16k(
   let incomplete = false;
   let reason: string | undefined;
   for (const c of targetClips) {
-    if (!c.mediaId || c.muted) continue;
+    if (!c.mediaId || c.muted || isFreezeClip(c) || c.reversed) continue;
     if (!audioBufferCache.has(c.mediaId)) {
       const blob = registry.getBlob(c.mediaId);
       if (blob) {
@@ -314,7 +358,7 @@ export async function extractTimelinePcm16k(
   }
 
   for (const c of targetClips) {
-    if (!c.mediaId || c.muted) continue;
+    if (!c.mediaId || c.muted || isFreezeClip(c) || c.reversed) continue; // freeze/reverso = silêncio (v1)
     const buf = audioBufferCache.get(c.mediaId);
     if (!buf) {
       incomplete = true;
@@ -324,9 +368,16 @@ export async function extractTimelinePcm16k(
 
     const src = off.createBufferSource();
     src.buffer = buf;
-    const speed = c.speed || 1;
-    src.playbackRate.value = speed;
-    const playDuration = Math.min(c.duration, Math.max(0, buf.duration - c.inPoint) / speed);
+    const plan = transcriptionClipPlan(c, buf.duration);
+    if (plan.knots.length) {
+      src.playbackRate.setValueAtTime(Math.max(0.0625, plan.knots[0].rate), c.start);
+      for (const knot of plan.knots.slice(1)) {
+        src.playbackRate.linearRampToValueAtTime(Math.max(0.0625, knot.rate), c.start + knot.rel);
+      }
+    } else {
+      src.playbackRate.value = plan.rate;
+    }
+    const playDuration = plan.relEnd;
 
     const gainNode = off.createGain();
     // A-05: transcreve o que se OUVE — volume e fades entram no mix
@@ -342,8 +393,8 @@ export async function extractTimelinePcm16k(
     src.connect(gainNode);
     gainNode.connect(off.destination);
 
-    if (playDuration > 0.05) {
-      src.start(c.start, Math.max(0, c.inPoint), playDuration * speed);
+    if (playDuration > 0.05 && plan.sourceDuration > 0) {
+      src.start(c.start, plan.sourceOffset, plan.sourceDuration);
     }
     if (playDuration < c.duration - 0.2) {
       incomplete = true;
