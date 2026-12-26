@@ -22,6 +22,7 @@ import { Clip, clipEnd, DEFAULT_AUDIO_FILTERS, obsParamsFor, volumeAt, fadeEnvel
 import type { AudioFilterConfig } from "./types";
 import { buildVoiceChain, ensureVoicePitch } from "./voiceFx";
 import { createGateNode, ensureGateModule } from "./gateWorklet";
+import { hasSpeedCurve, isFreezeClip, rateAutomationKnots, sourceLength, sourceTimeAt } from "./timeMap";
 
 export interface OfflineProgressInfo {
   stage: "prepare" | "render" | "finish";
@@ -147,7 +148,8 @@ export async function renderAudioMix(duration: number, onProgress?: (p: number) 
   const withSound = clips.filter((c) => c.kind === "video" || c.kind === "audio");
   const audible = withSound.filter((c) => {
     const track = tracks.find((t) => t.id === c.trackId);
-    return !c.muted && !track?.muted && (c.volume ?? 1) > 0.001;
+    // Fase 1: reverso e freeze são mudos na v1 — mesma regra do preview
+    return !c.muted && !track?.muted && (c.volume ?? 1) > 0.001 && !c.reversed && !isFreezeClip(c);
   });
   if (!audible.length) return null;
 
@@ -205,7 +207,20 @@ export async function renderAudioMix(duration: number, onProgress?: (p: number) 
     const src = off.createBufferSource();
     src.buffer = buf;
     const speed = Math.max(0.0625, Math.min(16, c.speed || 1));
-    src.playbackRate.value = speed;
+    if (hasSpeedCurve(c)) {
+      // Fase 1: rampa de velocidade no áudio — nós adaptativos com taxa
+      // corrigida pela integral (rateAutomationKnots): amostrar a taxa
+      // verdadeira em rampa linear consumia a fonte cedo demais em curva
+      // íngreme e o áudio terminava até ~128ms antes do fim do clipe.
+      const knots = rateAutomationKnots(c);
+      const t0 = Math.max(0, c.start);
+      src.playbackRate.setValueAtTime(Math.max(0.0625, knots[0].rate), t0);
+      for (const knot of knots.slice(1)) {
+        src.playbackRate.linearRampToValueAtTime(Math.max(0.0625, knot.rate), t0 + knot.rel);
+      }
+    } else {
+      src.playbackRate.value = speed;
+    }
     const gain = off.createGain();
     const g0 = Math.max(0.0001, c.volume ?? 1);
     const start = Math.max(0, c.start);
@@ -265,7 +280,7 @@ export async function renderAudioMix(duration: number, onProgress?: (p: number) 
       src.connect(gain).connect(off.destination);
     }
     const offsetInBuf = Math.max(0, Math.min(buf.duration - 0.01, c.inPoint || 0));
-    const durInBuf = Math.max(0.01, Math.min(buf.duration - offsetInBuf, c.duration * speed));
+    const durInBuf = Math.max(0.01, Math.min(buf.duration - offsetInBuf, hasSpeedCurve(c) ? sourceLength(c) : c.duration * speed));
     src.start(start, offsetInBuf, durInBuf);
   }
   return off.startRendering();
@@ -621,7 +636,7 @@ export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult
         continue;
       }
       if (el instanceof HTMLVideoElement) {
-        const target = c.inPoint + (t - c.start) * (c.speed || 1);
+        const target = sourceTimeAt(c, t - c.start); // Fase 1: curva/reverso/freeze exatos por quadro
         seeks.push(seekVideo(el, target));
       }
     }

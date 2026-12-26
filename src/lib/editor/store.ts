@@ -31,6 +31,28 @@ import { validateProjectSnapshot } from "./projectValidation";
 import { useSaveStatus } from "./saveStatus";
 import { useSettings } from "./settings";
 import { t } from "./i18n";
+import { hasSpeedCurve, isFreezeClip, relAtSource, sourceLength, sourceTimeAt, trimmedTimeMap, trimPartsPreserveTimeMap } from "./timeMap";
+
+
+/**
+ * Fase 1: o que o clipe de áudio extraído herda do mapa de tempo.
+ * - freeze: RECUSA (null) — quadro parado não tem áudio pra extrair; o
+ *   clipe extraído nasceria speed 0/mudo quebrado. A UI já avisa a falha.
+ * - reverso: limpa — o áudio extraído toca PRA FRENTE (reverso é mudo na
+ *   v1; herdar o flag deixaria o áudio destacado mudo sem explicação).
+ * - curva: fica — o áudio destacado segue o mesmo speed ramp do vídeo.
+ * - speed 0 fora de freeze (dado torto): volta pra 1, nunca nasce parado.
+ */
+export function extractedAudioTimeMap(
+  clip: Pick<Clip, "speed" | "inPoint" | "outPoint" | "speedCurve" | "reversed">
+): { speed: number; reversed: undefined; speedCurve: Clip["speedCurve"] } | null {
+  if (isFreezeClip(clip)) return null;
+  return {
+    speed: clip.speed > 0 ? clip.speed : 1,
+    reversed: undefined,
+    speedCurve: clip.speedCurve?.map((pt) => ({ ...pt })),
+  };
+}
 
 interface Snapshot {
   project: ProjectMeta;
@@ -116,6 +138,10 @@ interface ProjectState extends Snapshot {
   applySilence: (clipId: string, ranges: { a: number; b: number }[], mode: SilenceMode) => void;
   duplicateClip: (id: string) => void;
   splitAt: (t: number) => void;
+  /** Fase 1: insere freeze frame (2s, quadro do playhead, mudo) no clipe de
+   *  vídeo, cortando nele e empurrando os seguintes da MESMA faixa.
+   *  Devolve false se o playhead não está sobre o clipe. 1 undo só. */
+  insertFreezeFrame: (clipId: string, at: number) => boolean;
   select: (id: string | null) => void;
   /** Seleciona múltiplos clipes de uma vez (arraste tipo área de trabalho do Windows) */
   selectMultiple: (ids: string[]) => void;
@@ -790,26 +816,59 @@ export const useProject = create<ProjectState>((set, get) => ({
       set((st) => ({ clips: [...st.clips, ...added], selectedId: added[0]?.id ?? st.selectedId, selectedIds: added[0] ? [added[0].id] : st.selectedIds }));
       return added.length;
     }
-    const sp = anchor.speed || 1;
-    const firstDur = Math.max(0.1, (parts[0].outPoint - parts[0].inPoint) / sp);
-    const extras = parts.slice(1).map((p) => ({
-      part: p,
-      duration: Math.max(0.1, (p.outPoint - p.inPoint) / sp),
-    }));
+    // Fase 1: parte DENTRO do trecho da âncora preserva curva/reverso —
+    // cada parte é um subsegmento do mapa de tempo (trimmedTimeMap), com
+    // a forma da curva amostrada e a direção mantida. Fora do trecho (ou
+    // âncora freeze) a forma não transfere: cai na velocidade média sem
+    // curva/reverso — e a UI avisa ANTES de aplicar (TrimDialog).
+    const preserve = trimPartsPreserveTimeMap(anchor, parts) && (hasSpeedCurve(anchor) || !!anchor.reversed);
+    const partMap = (pt: { inPoint: number; outPoint: number }) => {
+      if (preserve) {
+        const relA = relAtSource(anchor, anchor.reversed ? pt.outPoint : pt.inPoint);
+        const relB = relAtSource(anchor, anchor.reversed ? pt.inPoint : pt.outPoint);
+        const tm = trimmedTimeMap(anchor, Math.min(relA, relB), Math.max(relA, relB));
+        return {
+          duration: Math.max(0.1, tm.duration),
+          inPoint: pt.inPoint,
+          outPoint: pt.outPoint,
+          speed: anchor.speed > 0 ? anchor.speed : 1,
+          speedCurve: tm.speedCurve,
+          reversed: anchor.reversed,
+        };
+      }
+      const sp = isFreezeClip(anchor) ? 1 : Math.max(0.1, sourceLength(anchor) / Math.max(0.1, anchor.duration)) || anchor.speed || 1;
+      return {
+        duration: Math.max(0.1, (pt.outPoint - pt.inPoint) / sp),
+        inPoint: pt.inPoint,
+        outPoint: pt.outPoint,
+        speed: sp,
+        speedCurve: undefined,
+        reversed: undefined,
+      };
+    };
+    const first = partMap(parts[0]);
+    const firstDur = first.duration;
+    const extras = parts.slice(1).map((pt) => {
+      const map = partMap(pt);
+      return { part: pt, map, duration: map.duration };
+    });
     const extraTotal = extras.reduce((acc, e) => acc + e.duration, 0);
     const insertAt = anchor.start + firstDur;
     const shift = insertAt + extraTotal - clipEnd(anchor);
     let cursor = insertAt;
-    const added = extras.map(({ part, duration }) => {
+    const added = extras.map(({ map, duration }) => {
       const clip = makeClip({
         ...cloneClip(anchor),
         id: uid(),
         start: cursor,
         duration,
-        inPoint: part.inPoint,
-        outPoint: part.outPoint,
+        inPoint: map.inPoint,
+        outPoint: map.outPoint,
         transitionIn: undefined,
         silenceMark: undefined,
+        speed: map.speed,
+        speedCurve: map.speedCurve,
+        reversed: map.reversed,
       });
       cursor += duration;
       return clip;
@@ -818,7 +877,7 @@ export const useProject = create<ProjectState>((set, get) => ({
       clips: [
         ...st.clips.map((c) => {
           if (c.id === anchor.id) {
-            return { ...c, inPoint: parts[0].inPoint, outPoint: parts[0].outPoint, duration: firstDur };
+            return { ...c, inPoint: first.inPoint, outPoint: first.outPoint, duration: firstDur, speed: first.speed, speedCurve: first.speedCurve, reversed: first.reversed };
           }
           // seguintes da faixa andam junto (sem sobreposição com as partes)
           if (c.trackId === anchor.trackId && c.start >= clipEnd(anchor) - 0.001 && shift !== 0) {
@@ -940,6 +999,10 @@ export const useProject = create<ProjectState>((set, get) => ({
     const s = get();
     const clip = s.clips.find((c) => c.id === id);
     if (!clip || clip.kind !== "video" || !clip.mediaId) return null;
+    // Fase 1: freeze não tem áudio pra extrair — recusa sem criar clipe
+    // mudo quebrado nem mutar o original (a UI avisa a falha)
+    const timeMap = extractedAudioTimeMap(clip);
+    if (!timeMap) return null;
     const audioTrackId = defaultTrackId(s.tracks, "audio");
     const audioTrack = s.tracks.find((t) => t.id === audioTrackId);
     if (!audioTrack) return null;
@@ -991,6 +1054,10 @@ export const useProject = create<ProjectState>((set, get) => ({
       start: place,
       mediaId,
       muted: false,
+      // Fase 1: reverso limpo e speed válido; curva herdada (ver helper)
+      speed: timeMap.speed,
+      reversed: timeMap.reversed,
+      speedCurve: timeMap.speedCurve,
       // M-05: herda in/out/speed/volume/fades — NÃO herda o visual do
       // vídeo (transição/keyframes/animação/efeitos/texto)
       transitionIn: undefined,
@@ -1116,6 +1183,60 @@ export const useProject = create<ProjectState>((set, get) => ({
       }
       return { clips: [...clips, ...added] };
     });
+  },
+  insertFreezeFrame: (clipId, at) => {
+    const s = get();
+    const clip = s.clips.find((c) => c.id === clipId);
+    if (!clip || clip.kind !== "video") return false;
+    if (at < clip.start - 0.001 || at > clipEnd(clip) + 0.001) return false;
+    const FREEZE_DUR = 2;
+    const rel = Math.max(0, Math.min(clip.duration, at - clip.start));
+    const src = sourceTimeAt(clip, rel);
+    const freeze = cloneClip(clip, {
+      id: uid(),
+      start: clip.start + rel,
+      duration: FREEZE_DUR,
+      inPoint: src,
+      outPoint: src,
+      speed: 0,
+      speedCurve: undefined,
+      reversed: false,
+      muted: true,
+      fadeIn: 0,
+      fadeOut: 0,
+      transitionIn: undefined,
+      keyframes: undefined,
+      animation: undefined,
+    });
+    get().pushHistory();
+    set((st) => {
+      const out: Clip[] = [];
+      for (const c of st.clips) {
+        if (c.id === clip.id) {
+          // corta no playhead (sliceClip reparte o conteúdo); pedaço
+          // da direita anda pra depois do freeze
+          if (rel > 0.001) out.push(sliceClip(c, 0, rel));
+          out.push(freeze);
+          if (rel < c.duration - 0.001) {
+            const right = sliceClip(c, rel, c.duration, { id: uid() });
+            out.push({ ...right, start: right.start + FREEZE_DUR });
+          } else if (rel <= 0.001) {
+            out.push({ ...c, start: c.start + FREEZE_DUR });
+          }
+          continue;
+        }
+        // seguintes da mesma faixa empurram junto (outras faixas não mexem)
+        if (c.trackId === clip.trackId && c.start >= clip.start + rel - 0.001 && c.id !== clip.id) {
+          // quem começa exatamente no ponto de inserção também empurra,
+          // menos quem já foi tratado acima
+          out.push({ ...c, start: c.start + FREEZE_DUR });
+        } else {
+          out.push(c);
+        }
+      }
+      return { clips: out, selectedId: freeze.id, selectedIds: [freeze.id] };
+    });
+    return true;
   },
   select: (id) => set({ selectedId: id, selectedIds: id ? [id] : [] }),
   selectMultiple: (ids) => set({ selectedIds: ids, selectedId: ids[0] ?? null }),

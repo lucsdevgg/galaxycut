@@ -15,6 +15,7 @@ import { engine } from "@/lib/editor/playback";
 import { registry } from "@/lib/editor/media";
 import { fmtTime } from "@/lib/editor/types";
 import { detectSilence, SENSITIVITY_PRESETS, SilenceOptions, SilenceSpan } from "@/lib/editor/silence";
+import { relAtSource } from "@/lib/editor/timeMap";
 import type { SilenceMode } from "@/lib/editor/store";
 import { toast } from "sonner";
 import { useT } from "@/lib/editor/i18n";
@@ -245,12 +246,12 @@ export function SilenceDialog({ open, onOpenChange }: { open: boolean; onOpenCha
                       onClick={(e) => {
                         e.stopPropagation();
                         if (!source) return;
-                        // tempo no arquivo → tempo da timeline (no clipe analisado)
-                        const speed = source.speed || 1;
-                        const tt = source.start + Math.max(0, (s.start - source.inPoint) / speed) + 0.02;
+                        // tempo no arquivo → tempo da timeline (mapa de tempo:
+                        // curva/reverso incluídos)
+                        const tt = source.start + relAtSource(source, s.start) + 0.02;
                         engine.seek(Math.min(tt, usePlayback.getState().duration));
                       }}
-                      onKeyDown={(e) => { if (e.key === "Enter" && source) engine.seek(source.start + Math.max(0, (s.start - source.inPoint) / (source.speed || 1))); }}
+                      onKeyDown={(e) => { if (e.key === "Enter" && source) engine.seek(source.start + relAtSource(source, s.start)); }}
                       className="rounded p-0.5 text-zinc-500 hover:text-[var(--gc-accent)]"
                     >
                       <Play className="h-3.5 w-3.5" />

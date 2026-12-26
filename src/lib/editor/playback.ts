@@ -13,6 +13,7 @@ import { useSettings, type PlayheadMode, type PreviewQuality } from "./settings"
 import { toast } from "sonner";
 import { t } from "./i18n";
 import { nextShuttleRate } from "./shuttle";
+import { canLeadClock, isFreezeClip, relAtSource, sourceTimeAt, speedAt } from "./timeMap";
 
 type MediaEl = HTMLVideoElement | HTMLAudioElement | HTMLImageElement;
 
@@ -280,10 +281,15 @@ class PlaybackEngine {
           const key = this.bindings.get(clip.id);
           const el = key ? this.elements.get(key) : undefined;
           if (!(el instanceof HTMLMediaElement)) continue;
+          // Fase 1: mudo, freeze (speed 0) e reverso (seek-scrub, mudo)
+          // nunca lideram o relógio — e NÃO contam como mídia ativa: só
+          // freeze/reverso/mudo na tela segue o relógio de parede, sem o
+          // congelamento de buffering de 2,5s (anyMediaActive só pra
+          // clipe elegível a líder)
+          if (!canLeadClock(clip)) continue;
           anyMediaActive = true;
-          if (clip.muted) continue; // sem áudio não trava o relógio
           if (el.paused || el.seeking || el.readyState < 2) continue;
-          const elT = clip.start + (el.currentTime - clip.inPoint) / (clip.speed || 1);
+          const elT = clip.start + relAtSource(clip, el.currentTime);
           if (isFinite(elT) && elT >= clip.start - 0.05 && elT <= clip.start + clip.duration + 0.05) {
             leaderEl = el;
             leaderT = elT;
@@ -343,6 +349,7 @@ class PlaybackEngine {
           // essa carência TODA entrada de clipe dava um congelamento visível
           // (e às vezes pulo de conteúdo pela válvula)
           const inActivation = active.some((clip) => {
+            if (!canLeadClock(clip)) return false;
             const k = this.bindings.get(clip.id);
             const e = k ? this.elements.get(k) : undefined;
             if (!(e instanceof HTMLMediaElement)) return false;
@@ -780,7 +787,7 @@ class PlaybackEngine {
         if (!key || this.claims.get(key) === clip.id) continue; // dono atual: sync normal
         const el = this.elements.get(key);
         if (!(el instanceof HTMLMediaElement)) continue;
-        const expected = clip.inPoint + dtStart * (clip.speed || 1);
+        const expected = sourceTimeAt(clip, dtStart);
         this.primeEl(el, expected);
       }
     }
@@ -795,14 +802,20 @@ class PlaybackEngine {
       }
       const clip = byId.get(ownerId);
       if (!clip) continue;
-      const expected = clip.inPoint + (t - clip.start) * (clip.speed || 1);
+      const rel = t - clip.start;
+      const expected = sourceTimeAt(clip, rel);
       // shuttle: elemento acompanha a taxa (ré não existe em HTMLMediaElement:
       // pausa e busca em passos curtos — scrub visual, sem som)
-      const targetSpeed = Math.max(0.0625, Math.min(16, (clip.speed || 1) * Math.max(0.0625, this.shuttleRate)));
+      // Fase 1: taxa instantânea da curva (speedAt), não mais a constante
+      const targetSpeed = Math.max(0.0625, Math.min(16, speedAt(clip, rel) * Math.max(0.0625, this.shuttleRate)));
+      // Fase 1: reverso anda por seek-scrub (como a ré do shuttle) e freeze
+      // fica pausado no quadro exato — nenhum dos dois dá play() no elemento
+      const scrubOnly = isFreezeClip(clip) || !!clip.reversed;
 
-      if (playing && this.shuttleRate < 0) {
+      if (playing && (this.shuttleRate < 0 || scrubOnly)) {
         if (!el.paused) el.pause();
-        if (Math.abs(el.currentTime - expected) > 0.04) this.seekEl(el, expected, 110);
+        // freeze busca o quadro exato (limiar menor); reverso/ré em passos
+        if (Math.abs(el.currentTime - expected) > (isFreezeClip(clip) ? 0.01 : 0.04)) this.seekEl(el, expected, 110);
       } else if (playing) {
         if (el.paused) {
           // ATIVAÇÃO: posiciona UMA vez (com cooldown — nunca em storm) e toca
@@ -885,7 +898,9 @@ class PlaybackEngine {
       // shuttle: ré e >2× sem som (ininteligível e estoura o ouvido)
       const shuttleMute = this.shuttleRate < 0 || this.shuttleRate > 2;
       const voiceActive = c.duckUnderVoice && [...byId.values()].some((o) => o.id !== c.id && !o.duckUnderVoice && (o.kind === "video" || o.kind === "audio") && !o.muted && o.start <= t && o.start + o.duration > t);
-      const eff = c.muted || track?.muted || shuttleMute ? 0 : volumeAt(c, t) * fade * master * (voiceActive ? 0.25 : 1);
+      // Fase 1: reverso e freeze são mudos na v1 (paridade com a exportação)
+      const timeMapMute = !!c.reversed || isFreezeClip(c);
+      const eff = c.muted || track?.muted || shuttleMute || timeMapMute ? 0 : volumeAt(c, t) * fade * master * (voiceActive ? 0.25 : 1);
 
       // v9.4.1 CORREÇÃO DO MUDO PERSISTENTE: capturar um elemento no WebAudio
       // (createMediaElementSource) é IRREVERSÍVEL — a partir daí o áudio dele
@@ -936,13 +951,13 @@ class PlaybackEngine {
       if (c.kind !== "video" && c.kind !== "audio") continue;
       if (c.start > t || clipEnd(c) <= t) continue;
       const tr = tracks.find((x) => x.id === c.trackId);
-      if (c.muted || tr?.muted) continue;
+      if (c.muted || tr?.muted || c.reversed || isFreezeClip(c)) continue; // reverso/freeze mudos (v1)
       const m = media.find((x) => x.id === c.mediaId);
       if (!m?.peaks?.length || !m.duration) {
         lvl = Math.max(lvl, 0.008); // tem som, mas sem picos calculados
         continue;
       }
-      const srcT = c.inPoint + (t - c.start) * c.speed;
+      const srcT = sourceTimeAt(c, t - c.start);
       const idx = Math.min(m.peaks.length - 1, Math.max(0, Math.floor((srcT / m.duration) * m.peaks.length)));
       lvl = Math.max(lvl, m.peaks[idx] * c.volume * fadeEnvelope(c, t));
     }

@@ -100,6 +100,21 @@ describe("validateSharePayload (link forjado)", () => {
     expect(Number.isFinite(out.clips[0].duration)).toBe(true);
   });
 
+  it("revisamento #3: curva com milhares de pontos é saneada pro teto de 32", () => {
+    const p = samplePayload();
+    const many = Array.from({ length: 5000 }, (_, i) => ({ u: i / 4999, speed: 1 + (i % 7) }));
+    p.clips = [{ ...p.clips[0], speedCurve: many } as Clip];
+    const out = validateSharePayload(p);
+    expect(out.clips[0].speedCurve).toHaveLength(32);
+    expect(out.clips[0].speedCurve![0].u).toBe(0);
+    expect(out.clips[0].speedCurve![31].u).toBe(1);
+    // curva inválida some em vez de quebrar o mapa de tempo
+    p.clips = [{ ...p.clips[0], speedCurve: "rampa" } as unknown as Clip];
+    expect(validateSharePayload(p).clips[0].speedCurve).toBeUndefined();
+    p.clips = [{ ...p.clips[0], speedCurve: [{ u: 0, speed: 1 }] } as Clip];
+    expect(validateSharePayload(p).clips[0].speedCurve).toBeUndefined();
+  });
+
   it("limita a quantidade de clipes", () => {
     const p = samplePayload();
     p.clips = Array.from({ length: 2001 }, () => makeClip({ kind: "text", trackId: "V1", start: 0, duration: 1 }));

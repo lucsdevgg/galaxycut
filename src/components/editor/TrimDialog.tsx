@@ -17,6 +17,7 @@ import { registry } from "@/lib/editor/media";
 import { decodeAudioOf, peaksFromBuffer } from "@/lib/editor/wav";
 import { DbMeter } from "./DbMeter";
 import { useT } from "@/lib/editor/i18n";
+import { hasSpeedCurve, isFreezeClip, trimPartsPreserveTimeMap } from "@/lib/editor/timeMap";
 import { toast } from "sonner";
 
 /** localStorage: dispensa a abertura automática ao importar (a opção
@@ -115,6 +116,7 @@ function TrimDialogInner({
   const [applying, setApplying] = useState(false);
   const [drag, setDrag] = useState<{ kind: "in" | "out" | "move" | "head"; idx: number; startX: number; orig: Part | number } | null>(null);
 
+  const anchorClip = useProject((s) => (anchorClipId ? s.clips.find((c) => c.id === anchorClipId) ?? null : null));
   const url = useMemo(() => registry.getUrl(mediaId), [mediaId]);
   const sorted = useMemo(() => [...parts].sort((a, b) => a.inPt - b.inPt), [parts]);
   const activePart = parts[activeIdx] ?? null;
@@ -660,6 +662,19 @@ function TrimDialogInner({
             </button>
           </div>
         </div>
+
+        {/* Fase 1: aplicar destruiria curva/reverso/freeze da âncora
+            (parte fora do trecho atual, ou âncora freeze) — avisa ANTES */}
+        {anchorClip &&
+          (isFreezeClip(anchorClip) || hasSpeedCurve(anchorClip) || anchorClip.reversed) &&
+          !trimPartsPreserveTimeMap(
+            anchorClip,
+            sorted.map((pt) => ({ inPoint: pt.inPt, outPoint: pt.outPt }))
+          ) && (
+            <p role="alert" className="shrink-0 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-200">
+              {t("trim.speedMapWarning")}
+            </p>
+          )}
 
         {/* ===== rodapé ===== */}
         <div className="mt-auto flex shrink-0 flex-wrap items-center gap-3 border-t border-[#1f2837] pt-3">

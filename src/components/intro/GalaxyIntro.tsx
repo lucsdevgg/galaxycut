@@ -161,7 +161,8 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
   const enterRef = useRef<(() => void) | null>(null);
   const introSound = useSettings((s) => s.introSound);
   const rootRef = useRef<HTMLElement>(null);
-  const onDoneRef = useRef(onDone); onDoneRef.current = onDone;
+  const onDoneRef = useRef(onDone);
+  useEffect(() => { onDoneRef.current = onDone; }, [onDone]);
   const doneRef = useRef(false);
 
   useEffect(() => {

@@ -5,6 +5,7 @@
 // (crash/NaN no render). Agora: esquema/versão/tipos conferidos aqui, com
 // erro nomeando o campo — e quem chama decide sem corromper o projeto atual.
 import type { Clip, MediaFolder, MediaMeta, ProjectMeta, Track } from "./types";
+import { durationFor, MAX_CURVE_POINTS, type SpeedCurvePoint } from "./timeMap";
 
 /** versão do formato de snapshot gravado a partir da Fase 1.
  *  Snapshots antigos (sem o campo) são a "versão 0" e continuam aceitos
@@ -147,6 +148,76 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
       // campos numéricos opcionais: se vieram, precisam ser números de verdade
       for (const f of ["x", "y", "scale", "rotation", "opacity", "speed", "fadeIn", "fadeOut", "volume"] as const) {
         if (c[f] !== undefined && !isFiniteNum(c[f])) errors.push(`clips[${i}].${f}: esperado número`);
+      }
+      // Fase 1: curva de velocidade / reverso / freeze (SNAPSHOT_VERSION
+      // segue 1 — campos opcionais novos não quebram snapshot antigo).
+      // Combinações que o mapa de tempo não sabe tocar são recusadas
+      // AQUI, com o campo nomeado, em vez de quebrar no render/export.
+      if (c.reversed !== undefined && typeof c.reversed !== "boolean")
+        errors.push(`clips[${i}].reversed: esperado booleano`);
+      const speed = isFiniteNum(c.speed) ? c.speed : undefined;
+      const isFreeze = speed === 0;
+      if (speed !== undefined && speed < 0)
+        errors.push(`clips[${i}].speed: esperado número >= 0 (0 = freeze frame)`);
+      else if (speed !== undefined && speed > 0 && (speed < 0.05 || speed > 16))
+        errors.push(`clips[${i}].speed: velocidade absurda (esperado entre 0.05 e 16, ou 0 = freeze)`);
+      if (isFreeze) {
+        // freeze = quadro parado: in===out, sem curva, sem reverso
+        if (!isFiniteNum(c.inPoint) || !isFiniteNum(c.outPoint) || c.inPoint !== c.outPoint)
+          errors.push(`clips[${i}].speed: freeze (speed 0) exige inPoint === outPoint`);
+        if (c.speedCurve !== undefined)
+          errors.push(`clips[${i}].speedCurve: freeze não pode ter curva de velocidade`);
+        if (c.reversed)
+          errors.push(`clips[${i}].reversed: freeze não pode ser reverso`);
+      }
+      if (c.speedCurve !== undefined) {
+        if (!Array.isArray(c.speedCurve)) {
+          errors.push(`clips[${i}].speedCurve: esperado lista de pontos`);
+        } else if (c.speedCurve.length < 2) {
+          errors.push(`clips[${i}].speedCurve: esperado pelo menos 2 pontos`);
+        } else if (c.speedCurve.length > MAX_CURVE_POINTS) {
+          errors.push(`clips[${i}].speedCurve: mais de ${MAX_CURVE_POINTS} pontos`);
+        } else {
+          let prevU = -Infinity;
+          let curveOk = true;
+          c.speedCurve.forEach((pt, j) => {
+            if (!isObj(pt)) { curveOk = false; return errors.push(`clips[${i}].speedCurve[${j}]: esperado objeto`); }
+            if (!isFiniteNum(pt.u) || pt.u < 0 || pt.u > 1) {
+              curveOk = false;
+              errors.push(`clips[${i}].speedCurve[${j}].u: esperado número entre 0 e 1`);
+            } else if (pt.u <= prevU) {
+              curveOk = false;
+              errors.push(`clips[${i}].speedCurve[${j}].u: esperado crescente`);
+            } else prevU = pt.u;
+            if (!isFiniteNum(pt.speed) || pt.speed < 0.1 || pt.speed > 8) {
+              curveOk = false;
+              errors.push(`clips[${i}].speedCurve[${j}].speed: esperado número entre 0.1 e 8`);
+            }
+            if (pt.easing !== undefined && pt.easing !== "linear" && pt.easing !== "easeInOut") {
+              curveOk = false;
+              errors.push(`clips[${i}].speedCurve[${j}].easing: esperado linear|easeInOut`);
+            }
+          });
+          // duração tem que ser a integral da curva (tolerância: o maior
+          // entre 50ms e 3% — cobre amostragem de split/trim; além disso
+          // o mapa dessincroniza de preview/export e é dado corrompido)
+          if (
+            curveOk && !isFreeze && isFiniteNum(c.duration) &&
+            isFiniteNum(c.inPoint) && isFiniteNum(c.outPoint) && c.outPoint > c.inPoint
+          ) {
+            const natural = durationFor({
+              inPoint: c.inPoint,
+              outPoint: c.outPoint,
+              duration: c.duration,
+              speed: speed && speed > 0 ? speed : 1,
+              speedCurve: c.speedCurve as SpeedCurvePoint[],
+            });
+            if (Math.abs(c.duration - natural) > Math.max(0.05, natural * 0.03))
+              errors.push(
+                `clips[${i}].duration: ${c.duration}s incompatível com a curva (natural ${natural.toFixed(3)}s)`
+              );
+          }
+        }
       }
       if (c.text !== undefined && !isObj(c.text)) errors.push(`clips[${i}].text: esperado objeto`);
       if (c.keyframes !== undefined && !Array.isArray(c.keyframes)) errors.push(`clips[${i}].keyframes: esperado lista`);

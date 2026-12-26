@@ -1,5 +1,7 @@
 // GalaxyCut — tipos do projeto de edição
 import type { VoiceFxId, VoiceFxParams } from "./voiceFx";
+import { trimmedTimeMap, type SpeedCurvePoint } from "./timeMap";
+export type { SpeedCurvePoint } from "./timeMap";
 
 export type ClipKind = "video" | "image" | "audio" | "text";
 export type TrackKind = "video" | "audio" | "text";
@@ -527,7 +529,13 @@ export interface Clip {
   hue: number; // graus
   sepia: number; // 0..1
   grayscale: number; // 0..1
-  speed: number; // 0.25..4
+  speed: number; // 0.25..4 (0 = freeze frame: quadro congelado, inPoint===outPoint)
+  /** Fase 1: curva de velocidade (speed ramp) — quando presente com >=2
+   *  pontos, manda no mapa de tempo (ver timeMap.ts); `speed` vira reserva */
+  speedCurve?: SpeedCurvePoint[];
+  /** Fase 1: reproduz o trecho de trás pra frente (in<out intactos);
+   *  áudio mudo na v1 (preview e exportação) */
+  reversed?: boolean;
   fadeIn: number; // segundos
   fadeOut: number;
   volume: number; // 0..2
@@ -1035,6 +1043,7 @@ export function cloneClip(c: Clip, patch: Partial<Clip> = {}): Clip {
     effects: merged.effects?.map((e) => ({ ...e, params: e.params ? { ...e.params } : undefined })),
     crop: merged.crop ? { ...merged.crop } : undefined,
     volumeEnvelope: merged.volumeEnvelope?.map((v) => ({ ...v })),
+    speedCurve: merged.speedCurve?.map((pt) => ({ ...pt })),
     text: merged.text ? { ...merged.text, words: merged.text.words?.map((w) => ({ ...w })) } : undefined,
   };
 }
@@ -1055,14 +1064,17 @@ export function sliceClip(c: Clip, relStart: number, relEnd: number, patch: Part
   const rs = Math.max(0, Math.min(c.duration, relStart));
   const re = Math.max(rs, Math.min(c.duration, relEnd));
   const dur = Math.max(0.001, re - rs);
-  const speed = c.speed || 1;
   const atStart = rs <= 0.001;
   const atEnd = re >= c.duration - 0.001;
+  // Fase 1: in/out/curva do pedaço vêm do mapa de tempo (curva remapeada,
+  // reverso troca as pontas, freeze mantém in===out)
+  const tm = trimmedTimeMap(c, rs, re);
   const out = cloneClip(c, {
     start: c.start + rs,
     duration: dur,
-    inPoint: c.inPoint + rs * speed,
-    outPoint: c.inPoint + re * speed,
+    inPoint: tm.inPoint,
+    outPoint: tm.outPoint,
+    speedCurve: tm.speedCurve,
     fadeIn: atStart ? Math.min(c.fadeIn, dur) : 0,
     fadeOut: atEnd ? Math.min(c.fadeOut, dur) : 0,
     transitionIn: atStart ? c.transitionIn : undefined,
