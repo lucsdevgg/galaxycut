@@ -177,6 +177,17 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
     const stars = q<HTMLCanvasElement>("[data-stars]")!;
     const clips = Array.from(root.querySelectorAll<HTMLElement>("[data-clip]"));
     let clicked = false, boomed = false, raf = 0;
+    let kickLoop: (() => void) | null = null;
+    // aparelho fraco/tela pequena: menos partículas, sem rastro, blur menor
+    const lowFx = matchMedia("(pointer: coarse)").matches || innerWidth <= 640;
+    let laneW = 0;
+    let tracksW = 0; // playhead mora em .tracks (inclui o rótulo), hero na lane
+    const measureLane = () => {
+      laneW = hero.parentElement?.clientWidth || innerWidth * 0.8;
+      tracksW = playhead.parentElement?.clientWidth || laneW;
+    };
+    let lastTc = "";
+    let lastGlow = -1;
     const reducedEarly = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const audio = reducedEarly || !useSettings.getState().introSound ? null : createIntroAudio();
     root.dataset.audioState = audio ? audio.ctx.state : "off";
@@ -255,7 +266,10 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
     const drawStars = () => {
       const x = stars.getContext("2d"); if (!x) return;
       let s = 42; const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
-      stars.width = innerWidth; stars.height = innerHeight;
+      // só redimensiona quando o tamanho muda (resize de canvas realoca e
+      // limpa — fazer isso à toa custava um frame inteiro no celular)
+      if (stars.width !== innerWidth) stars.width = innerWidth;
+      if (stars.height !== innerHeight) stars.height = innerHeight;
       x.clearRect(0, 0, stars.width, stars.height);
       for (let i = 0; i < 130; i++) {
         x.globalAlpha = 0.15 + rnd() * 0.6;
@@ -263,19 +277,20 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
         x.beginPath(); x.arc(rnd() * stars.width, rnd() * stars.height, rnd() * 1.4 + 0.3, 0, 7); x.fill();
       }
     };
-    drawStars(); addEventListener("resize", drawStars);
+    drawStars(); measureLane();
 
     const P: { vx: number; vy: number; vz: number; size: number; col: string; spin: number }[] = [];
     { let s = 7; const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
       const cols = ["#ffffff", "#86efac", "#22c55e", "#93c5fd", "#fbbf24"];
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < (lowFx ? 80 : 150); i++) {
         const a = rnd() * Math.PI * 2, r = Math.pow(rnd(), 0.6);
         P.push({ vx: Math.cos(a) * r, vy: Math.sin(a) * r * 0.72, vz: 0.55 + rnd() * 0.9,
           size: 0.6 + rnd() * 2.2, col: cols[i % cols.length], spin: rnd() * 6.28 });
       } }
     const drawFx = (time: number) => {
-      fx.width = innerWidth; fx.height = innerHeight;
-      if (time < BOOM) return;
+      if (time < BOOM) return; // antes da explosão: nem toca no canvas
+      if (fx.width !== innerWidth) fx.width = innerWidth;
+      if (fx.height !== innerHeight) fx.height = innerHeight;
       const c = fx.getContext("2d"); if (!c) return;
       const p = seg(time, BOOM, TOTAL - 150), cx = innerWidth * 0.68, cy = innerHeight * 0.60;
       c.clearRect(0, 0, fx.width, fx.height);
@@ -291,16 +306,21 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
         c.globalAlpha = alpha; c.fillStyle = pt.col;
         c.save(); c.translate(x, y); c.rotate(pt.spin + p * 4);
         c.fillRect(-sz / 2, -sz / 2, sz, sz * 0.62); c.restore();
-        c.globalAlpha = alpha * 0.4; c.strokeStyle = pt.col; c.lineWidth = Math.max(1, sz * 0.3);
-        c.beginPath(); c.moveTo(x, y); c.lineTo(cx + (x - cx) * 0.86, cy + (y - cy) * 0.86); c.stroke();
+        if (!lowFx) { // rastro: stroke por partícula, só no desktop
+          c.globalAlpha = alpha * 0.4; c.strokeStyle = pt.col; c.lineWidth = Math.max(1, sz * 0.3);
+          c.beginPath(); c.moveTo(x, y); c.lineTo(cx + (x - cx) * 0.86, cy + (y - cy) * 0.86); c.stroke();
+        }
       }
       c.globalAlpha = 1;
     };
 
     const render = (time: number) => {
-      bar.style.width = Math.min(100, (time / TOTAL) * 100) + "%";
-      tc.textContent = "00:0" + Math.floor(time / 1000) + ":" +
+      // leitura de layout ANTES das escritas de estilo (sem thrash)
+      const playRect = time < CLICK + 260 ? playBtn.getBoundingClientRect() : null;
+      bar.style.transform = `scaleX(${Math.min(1, time / TOTAL)})`;
+      const tcText = "00:0" + Math.floor(time / 1000) + ":" +
         String(Math.floor((time % 1000) / 33)).padStart(2, "0");
+      if (tcText !== lastTc) { lastTc = tcText; tc.textContent = tcText; }
       const rise = easeOut(seg(time, 0, 520));
       const tilt = easeInOut(seg(time, TILT0, TILT1));
       const push = lerp(1, 1.07, easeIn(seg(time, RUN0, BOOM)));
@@ -308,7 +328,7 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
         ? Math.sin((time - BOOM) * 0.11) * 3 * (1 - (time - BOOM) / 260) : 0;
       const dissolve = seg(time, BOOM + 120, BOOM + 620);
       editor.style.opacity = String(rise * (1 - dissolve));
-      editor.style.filter = dissolve ? `blur(${dissolve * 16}px) brightness(${1 + dissolve * 1.6})` : "none";
+      editor.style.filter = dissolve ? `blur(${dissolve * (lowFx ? 8 : 16)}px) brightness(${1 + dissolve * 1.6})` : "none";
       editor.style.transform =
         `translate(-50%,${lerp(-46, -50, rise)}%) translateX(${shake + tilt * Math.min(170, innerWidth * 0.16)}px)` +
         ` rotateY(${lerp(0, 42, tilt)}deg) scale(${lerp(0.97, 1, rise) * push})`;
@@ -317,8 +337,8 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
         c.style.opacity = String(p);
         c.style.transform = `translateY(${(1 - p) * 10}px) scaleX(${lerp(0.9, 1, p)})`;
       });
-      const r = playBtn.getBoundingClientRect();
-      if (time < CLICK + 260) {
+      const r = playRect;
+      if (time < CLICK + 260 && r) {
         const p = easeInOut(seg(time, 90, CLICK));
         const x = lerp(innerWidth * 0.14, r.left + r.width * 0.6, p);
         const y = lerp(innerHeight * 0.88, r.top + r.height * 0.55, p) - Math.sin(p * Math.PI) * 64;
@@ -333,14 +353,15 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
       }
       const run = Math.pow(seg(time, RUN0, BOOM), 2.1);
       const hx = lerp(1.5, 76, run);
-      hero.style.left = hx + "%"; playhead.style.left = hx + 8 + "%";
+      // hero/playhead/trail só por transform (left/width forçavam layout)
       hero.style.transformOrigin = "left center";
-      hero.style.transform = `scaleX(${1 - run * 0.55}) scaleY(${1 - run * 0.12})`;
-      playhead.style.transform = "none";
+      hero.style.transform = `translateX(${(hx / 100) * laneW}px) scaleX(${1 - run * 0.55}) scaleY(${1 - run * 0.12})`;
+      playhead.style.transform = `translateX(${((hx + 8) / 100) * tracksW}px)`;
       hero.style.opacity = String(seg(time, RUN0 - 260, RUN0 + 120) * (time >= BOOM ? 0 : 1));
-      hero.style.boxShadow = `0 0 ${22 + run * 46}px rgba(34,197,94,.95)`;
-      trail.style.left = Math.max(0, hx - 26 * run) + "%";
-      trail.style.width = 26 * run + "%";
+      const glow = Math.round((22 + run * 46) / 8) * 8; // quantizado: repaint só em degraus
+      if (glow !== lastGlow) { lastGlow = glow; hero.style.boxShadow = `0 0 ${glow}px rgba(34,197,94,.95)`; }
+      trail.style.transformOrigin = "left center";
+      trail.style.transform = `translateX(${(Math.max(0, hx - 26 * run) / 100) * laneW}px) scaleX(${run})`;
       trail.style.opacity = String(run * (time >= BOOM ? 0 : 1));
       playhead.style.opacity = String(time >= BOOM ? 0 : 1);
       const near = seg(time, BOOM - 520, BOOM);
@@ -353,6 +374,21 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
       flash.style.transform = `scale(${lerp(0.35, 2.6, easeOut(fl))})`;
       root.style.opacity = String(1 - seg(time, REVEAL + 180, TOTAL));
     };
+
+    // portão de entrada: um render parado (sem rAF infinito drenando o
+    // celular enquanto a pessoa não toca); resize redesenha uma vez
+    const renderGate = () => {
+      render(520);
+      cursor.style.opacity = "0";
+      bar.style.transform = "scaleX(0)";
+      if (lastTc !== "00:00:00") { lastTc = "00:00:00"; tc.textContent = "00:00:00"; }
+    };
+    const onResize = () => {
+      drawStars();
+      measureLane();
+      if (!started && !doneRef.current) renderGate();
+    };
+    addEventListener("resize", onResize);
 
     const finish = () => {
       if (doneRef.current) return;
@@ -372,7 +408,9 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
       root.dataset.autoplay = source === "auto" ? "allowed" : "blocked";
       root.dataset.audioState = audio ? audio.ctx.state : "off";
       setWaiting(false); setEntering(false);
+      measureLane();
       scheduleAudio();
+      kickLoop?.();
     };
     // Sonda de autoplay: contexto já "running" ou resume() que libera
     // sem gesto = navegador permite -> intro direta com som, sem clique.
@@ -432,6 +470,10 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
     };
     addEventListener("keydown", onKey);
     q<HTMLButtonElement>("[data-skip]")?.addEventListener("click", finish);
+    // aba oculta no meio da intro: encerra (relógio de parede seguiria
+    // correndo e a pessoa voltaria pra um clarão/revelação pela metade)
+    const onVisibility = () => { if (document.hidden) finish(); };
+    document.addEventListener("visibilitychange", onVisibility);
 
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
     let reducedTimer = 0;
@@ -441,22 +483,20 @@ export function GalaxyIntro({ onDone }: { ready?: boolean; onDone: () => void })
       reducedTimer = window.setTimeout(finish, 450);
     } else {
       const frame = (now: number) => {
-        if (!started) {
-          // Portão: editor de vidro parado e bonito atrás da pílula;
-          // ao entrar, a coreografia começa do zero com o som junto.
-          render(520); cursor.style.opacity = "0"; bar.style.width = "0%"; tc.textContent = "00:00:00";
-          raf = requestAnimationFrame(frame); return;
-        }
+        raf = 0;
+        if (!started) { renderGate(); return; } // parado até entrar (kickLoop religa)
         const time = now - introStart;
         render(Math.min(time, TOTAL));
         if (time >= TOTAL) { finish(); return; }
         if (!doneRef.current) raf = requestAnimationFrame(frame);
       };
-      raf = requestAnimationFrame(frame);
+      kickLoop = () => { if (!raf && !doneRef.current) raf = requestAnimationFrame(frame); };
+      kickLoop();
     }
     return () => {
       cancelAnimationFrame(raf); clearTimeout(reducedTimer); clearTimeout(probeTimer);
-      removeEventListener("keydown", onKey); removeEventListener("resize", drawStars);
+      removeEventListener("keydown", onKey); removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibility);
       removeEventListener("pointerdown", unlock, true);
       removeEventListener("touchstart", unlock, true);
       removeEventListener("keydown", unlock, true);

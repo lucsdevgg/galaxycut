@@ -43,28 +43,38 @@ export function normalizeChroma(c?: Partial<ChromaKeyParams> | null): ChromaKeyP
  */
 export function keyChroma(rgba: Uint8ClampedArray, params: ChromaKeyParams): Uint8ClampedArray {
   const key = parseHexColor(params.color) ?? [0, 177, 64];
-  const tol = clamp01(params.tolerance) * 0.75; // distância normalizada 0..~1.73
-  const soft = Math.max(0.001, clamp01(params.smoothness) * 0.75);
+  // distância em unidades 0..255 (equivale à normalizada ×255): compara
+  // o QUADRADO fora da banda de transição — sqrt só pra quem está na
+  // rampa. Resultado idêntico, sem alocação por pixel no despill.
+  const tol = clamp01(params.tolerance) * 0.75 * 255;
+  const soft = Math.max(0.001, clamp01(params.smoothness) * 0.75) * 255;
+  const tol2 = tol * tol;
+  const outer = tol + soft;
+  const outer2 = outer * outer;
   const spillAmt = clamp01(params.spill);
   // canal dominante da cor-chave (pro despill)
   const dom = key[0] >= key[1] && key[0] >= key[2] ? 0 : key[1] >= key[2] ? 1 : 2;
+  const kr = key[0], kg = key[1], kb = key[2];
   for (let i = 0; i + 3 < rgba.length; i += 4) {
     const a0 = rgba[i + 3];
     if (a0 === 0) continue;
-    const dr = (rgba[i] - key[0]) / 255;
-    const dg = (rgba[i + 1] - key[1]) / 255;
-    const db = (rgba[i + 2] - key[2]) / 255;
-    const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+    const dr = rgba[i] - kr;
+    const dg = rgba[i + 1] - kg;
+    const db = rgba[i + 2] - kb;
+    const dist2 = dr * dr + dg * dg + db * db;
     let keep: number;
-    if (dist <= tol) keep = 0;
-    else if (dist >= tol + soft) keep = 1;
-    else keep = (dist - tol) / soft;
+    if (dist2 <= tol2) keep = 0;
+    else if (dist2 >= outer2) keep = 1;
+    else keep = (Math.sqrt(dist2) - tol) / soft;
     rgba[i + 3] = Math.round(a0 * keep);
     // despill: puxa o canal dominante pra média dos outros dois,
     // proporcional ao quanto o pixel foi recortado (borda/franja)
     if (spillAmt > 0 && keep < 1) {
-      const others = [0, 1, 2].filter((c) => c !== dom);
-      const avg = (rgba[i + others[0]] + rgba[i + others[1]]) / 2;
+      const avg = dom === 0
+        ? (rgba[i + 1] + rgba[i + 2]) / 2
+        : dom === 1
+          ? (rgba[i] + rgba[i + 2]) / 2
+          : (rgba[i] + rgba[i + 1]) / 2;
       const excess = rgba[i + dom] - avg;
       if (excess > 0) rgba[i + dom] = Math.round(rgba[i + dom] - excess * spillAmt * (1 - keep));
     }

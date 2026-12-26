@@ -25,7 +25,6 @@ import { CommandPalette } from "./CommandPalette";
 import { ClipAiActions } from "./ClipAiActions";
 import { TutorialOverlay } from "@/components/tutorial/TutorialOverlay";
 import { shuttleLabel } from "@/lib/editor/shuttle";
-import { buildVtt } from "@/lib/editor/captionTools";
 
 // Fase 3 (code-splitting): diálogos pesados só baixam quando abrem —
 // o editor abre sem carregar exportador/transformação/busca de legenda.
@@ -141,7 +140,11 @@ export function EditorShell({ onExit }: { onExit: () => void }) {
       case "exportSrt":
       case "exportVtt": {
         void (async () => {
-          const { buildSrt, downloadBlob, sanitizeName } = await import("@/lib/editor/exporter");
+          const [{ buildSrt, sanitizeName }, { downloadBlob }, { buildVtt }] = await Promise.all([
+            import("@/lib/editor/exporter"),
+            import("@/lib/editor/download"),
+            import("@/lib/editor/captionTools"),
+          ]);
           const isVtt = id === "exportVtt";
           const body = isVtt ? buildVtt(st.clips) : buildSrt(st.project, st.clips);
           if (!body.trim()) { toast.info(tr("ex.srtEmpty")); return; }
@@ -359,12 +362,13 @@ export function EditorShell({ onExit }: { onExit: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [t]);
 
-  // garante que as fontes bonitas (Anton, Bangers…) carregaram antes de desenhar no canvas
+  // fontes de legenda entram ao abrir o editor (fora do caminho crítico
+  // da home/intro); quando chegam, redesenha pra legenda trocar de fonte
   useEffect(() => {
-    const fonts = ["700 40px Anton", "400 40px Bangers", "400 40px 'Luckiest Guy'", "400 40px 'Bebas Neue'"];
-    const f = (document as Document & { fonts?: FontFaceSet }).fonts;
-    if (!f) return;
-    Promise.all(fonts.map((x) => f.load(x).catch(() => undefined))).then(() => engine.markDirty());
+    void import("@/lib/editor/captionFonts")
+      .then(({ loadCaptionFonts }) => loadCaptionFonts())
+      .then(() => engine.markDirty())
+      .catch(() => undefined);
   }, []);
 
   const editor = isMobile ? (

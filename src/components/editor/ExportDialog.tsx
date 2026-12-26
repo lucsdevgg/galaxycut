@@ -11,10 +11,11 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { useProject, usePlayback } from "@/lib/editor/store";
 import {
-  buildSrt, canExport, downloadBlob, exportVideo, exportGif, exportWav, exportPng, exportJpg,
+  buildSrt, canExport, exportVideo, exportGif, exportWav, exportPng, exportJpg,
   listVideoFormats, outputSize, sanitizeName, suggestBitrate, VideoFormat, ExportProgress,
 } from "@/lib/editor/exporter";
 import { deliverExport, askExportDestination, isDesktopBuild } from "@/lib/editor/desktop";
+import { downloadBlob } from "@/lib/editor/download";
 import { useT } from "@/lib/editor/i18n";
 import { toast } from "sonner";
 import {

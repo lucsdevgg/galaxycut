@@ -269,6 +269,7 @@ export function PreviewStage({ canvasRef }: { canvasRef: React.RefObject<HTMLCan
 
   useEffect(() => {
     if (canvasRef.current) engine.bind(canvasRef.current);
+    return () => engine.dispose();
   }, []);
 
   // trocou a seleção pela timeline? o modo de edição aqui só liga clicando na

@@ -77,10 +77,34 @@ class PlaybackEngine {
   private lastSeekAt = new WeakMap<HTMLMediaElement, number>();
   /** v9.4.2 PRIMING: último pré-posicionamento silencioso de cada elemento */
   private lastPrimeAt = new WeakMap<HTMLMediaElement, number>();
+  /** seek pausado adiado por cooldown: alvo mais recente + timer por elemento */
+  private pausedSeekRetry = new Map<HTMLMediaElement, { t: number; timer: number }>();
   /** v9.4.2: quando o play() de ativação foi dado (carência de ativação do relógio) */
   private activatedAt = new WeakMap<HTMLMediaElement, number>();
   private raf = 0;
-  private dirty = true;
+  private _dirty = true;
+  /** dirty=true religa o loop se ele dormia (pausado e limpo) */
+  private get dirty() { return this._dirty; }
+  private set dirty(v: boolean) {
+    this._dirty = v;
+    if (v) this.ensureLoop();
+  }
+  private loopRunning = false;
+  private inLoop = false;
+  private unsubscribe: (() => void) | null = null;
+  private lastPoolClips: Clip[] | null = null;
+  private lastPoolMedia: unknown = null;
+  private onVisibility = () => {
+    if (typeof document === "undefined") return;
+    if (document.hidden) {
+      // aba oculta: para o rAF (o navegador já congela, mas sem deixar
+      // frame agendado nem loop "vivo" pra retomar em rajada)
+      cancelAnimationFrame(this.raf);
+      this.loopRunning = false;
+    } else {
+      this.dirty = true; // voltou: redesenha e religa
+    }
+  };
   // P-03: tempo médio de frame (EMA) + escala adaptativa atual do preview
   private frameMsAvg = 16;
   private previewScale = 1;
@@ -151,6 +175,30 @@ class PlaybackEngine {
     }
   }
 
+  /** Seek com o preview PAUSADO (scrub/edição de curva): mesma disciplina
+   *  do play — respeita el.seeking e um cooldown curto, em vez de
+   *  currentTime direto a cada pointermove (seek storm = travamento no
+   *  celular). Se o cooldown barrar, agenda UMA retentativa com o alvo
+   *  mais recente pra posição final nunca se perder. */
+  private seekPaused(el: HTMLMediaElement, t: number): void {
+    if (this.seekEl(el, t, 90)) return;
+    const prev = this.pausedSeekRetry.get(el);
+    if (prev) {
+      prev.t = t; // só o alvo mais recente importa
+      return;
+    }
+    const entry = { t, timer: 0 };
+    entry.timer = window.setTimeout(() => {
+      this.pausedSeekRetry.delete(el);
+      if (this.disposed || usePlayback.getState().playing) return;
+      if (Math.abs(el.currentTime - entry.t) > 0.02) {
+        this.seekEl(el, entry.t, 0);
+        this.markDirty();
+      }
+    }, 100);
+    this.pausedSeekRetry.set(el, entry);
+  }
+
   /** v9.4: tem um play esperando a mídia terminar de carregar? (indicador UI) */
   isPrepending(): boolean {
     return this.pendingPlay;
@@ -202,6 +250,17 @@ class PlaybackEngine {
   }
 
   bind(canvas: HTMLCanvasElement) {
+    // guarda contra bind repetido no mesmo canvas (StrictMode/remount):
+    // antes cada bind empilhava uma assinatura do store e um loop rAF
+    if (this.canvas === canvas && this.unsubscribe && !this.disposed) {
+      this.dirty = true;
+      return;
+    }
+    this.disposed = false;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.lastPoolClips = null;
+    this.lastPoolMedia = null;
     this.canvas = canvas;
     // alpha:false — o preview sempre pinta o fundo inteiro (letterbox +
     // drawFrame preenche preto), então o compositor pode tratar o canvas
@@ -219,25 +278,45 @@ class PlaybackEngine {
       });
       this.canvasRO.observe(canvas);
     }
-    this.startLoop();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onVisibility);
+      document.addEventListener("visibilitychange", this.onVisibility);
+    }
+    this.ensureLoop();
     // hook de depuração/testes: window.__gcEngine (sem ele, o motor é
     // inacessível do console — todo smoke test de mídia passa por aqui)
     if (typeof window !== "undefined") (window as unknown as { __gcEngine?: PlaybackEngine }).__gcEngine = this;
-    // re-render quando qualquer estado relevante muda
-    useProject.subscribe(() => {
+    // re-render quando qualquer estado relevante muda; o pool de
+    // elementos só ressincroniza quando clips/media trocam de referência
+    // (seleção/playhead/edição de campo não recriam decodificadores)
+    this.unsubscribe = useProject.subscribe((state) => {
       this.dirty = true;
-      this.syncPool();
+      if (state.clips !== this.lastPoolClips || state.media !== this.lastPoolMedia) {
+        this.lastPoolClips = state.clips;
+        this.lastPoolMedia = state.media;
+        this.syncPool();
+      }
       this.recomputeDuration();
     });
+    this.lastPoolClips = useProject.getState().clips;
+    this.lastPoolMedia = useProject.getState().media;
     this.syncPool();
     this.recomputeDuration();
   }
 
   dispose() {
     this.disposed = true;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibility);
+    for (const entry of this.pausedSeekRetry.values()) clearTimeout(entry.timer);
+    this.pausedSeekRetry.clear();
     this.canvasRO?.disconnect();
     this.canvasRO = null;
     cancelAnimationFrame(this.raf);
+    this.loopRunning = false;
+    this.canvas = null;
+    this.ctx = null;
     cancelAnimationFrame(this.glideRaf);
     this.glideTarget = null;
     this.startingPlays.clear();
@@ -245,14 +324,42 @@ class PlaybackEngine {
       if (el instanceof HTMLMediaElement) el.pause();
     }
     this.elements.clear();
+    this.elMeta.clear();
+    this.lastAttach.clear();
     this.bindings.clear();
     this.claims.clear();
+    this.pendingPlay = false;
+    this.lastPoolClips = null;
+    this.lastPoolMedia = null;
   }
 
-  private startLoop() {
+  /** Liga o loop se ele dormia. Dorme quando pausado e sem dirty (nada
+   *  pra desenhar — edição/seek/play religam via dirty) e com a aba
+   *  oculta. Durante o play ou com dirty pendente, segue em rAF. */
+  private ensureLoop() {
+    if (this.disposed || this.loopRunning || this.inLoop || !this.canvas) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    this.loopRunning = true;
+    this.raf = requestAnimationFrame(this.loopFrame);
+  }
+
+  private loopFrame = (now: number) => {
+    this.loopRunning = false;
     if (this.disposed) return;
-    const loop = (now: number) => {
-      if (this.disposed) return;
+    this.inLoop = true;
+    try {
+      this.runFrame(now);
+    } finally {
+      this.inLoop = false;
+    }
+    const cur = usePlayback.getState();
+    if (cur.playing || this.dirty || this.pendingPlay) this.ensureLoop();
+    // pausado e limpo: dorme até o próximo dirty/play (sem rAF à toa
+    // drenando bateria/CPU no celular com o editor parado)
+  };
+
+  private runFrame(now: number) {
+    {
       const pb = usePlayback.getState();
       // perf: CAP DE CADÊNCIA no fps do projeto. O relógio continua sendo
       // avaliado a cada rAF (stall/líder/fim respondem na hora), mas
@@ -437,9 +544,7 @@ class PlaybackEngine {
               : now + budgetMs;
         }
       }
-      this.raf = requestAnimationFrame(loop);
-    };
-    this.raf = requestAnimationFrame(loop);
+    }
   }
 
   // ---------- estado ----------
@@ -863,13 +968,7 @@ class PlaybackEngine {
         }
       } else {
         if (!el.paused) el.pause();
-        if (Math.abs(el.currentTime - expected) > 0.02) {
-          try {
-            el.currentTime = expected;
-          } catch {
-            /* noop */
-          }
-        }
+        if (Math.abs(el.currentTime - expected) > 0.02) this.seekPaused(el, expected);
       }
     }
   }
@@ -1035,6 +1134,10 @@ class PlaybackEngine {
       statusOf: (clipId) => this.statusOf(clipId),
       progressOf: (clipId) => this.loadProgress(clipId),
       preview: true, // atalhos SÓ do preview — export nunca liga esta flag
+      // estágio de pixel na resolução REAL do canvas (não do projeto):
+      // chroma/máscara/grade em 1080×1920 pra mostrar num canvas de
+      // ~400px era o maior vilão de frame no celular fraco
+      pixelScale: Math.min(1, k),
     });
     ctx.restore();
     // P-03: mede o frame (sync + desenho) e ajusta a escala (máx. 1×/s).

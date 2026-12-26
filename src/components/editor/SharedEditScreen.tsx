@@ -236,6 +236,10 @@ function ShareViewer({
     if (canvasRef.current) engine.bind(canvasRef.current);
     engine.seek(0);
     engine.markDirty();
+    void import("@/lib/editor/captionFonts")
+      .then(({ loadCaptionFonts }) => loadCaptionFonts())
+      .then(() => engine.markDirty())
+      .catch(() => undefined);
 
     void rehydrateMediaWithSources(payload.media, (done, total) => {
       if (!cancelled) setPrep({ done, total });
@@ -258,7 +262,7 @@ function ShareViewer({
     return () => {
       cancelled = true;
       if (autoTid) clearTimeout(autoTid);
-      engine.pause();
+      engine.dispose();
     };
   }, [payload, directMode]);
 

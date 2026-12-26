@@ -59,13 +59,8 @@ export default function RootLayout({
       <body
         className={`${archivo.variable} ${martian.variable} antialiased bg-[#080b11] text-zinc-200`}
       >
-        {/* fontes de legenda/thumbnail (Anton, Bangers, Luckiest Guy, Bebas Neue) — React 19 sobe pro <head> */}
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Anton&family=Bangers&family=Bebas+Neue&family=Luckiest+Guy&display=swap"
-          rel="stylesheet"
-        />
+        {/* fontes de legenda (Anton/Bangers/…) fora do caminho crítico:
+            entram ao abrir o editor — ver lib/editor/captionFonts.ts */}
         {/* B-08: PWA — registra o SW só na web (desktop já é offline) */}
         <script
           dangerouslySetInnerHTML={{

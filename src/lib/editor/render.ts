@@ -17,7 +17,7 @@ import {
   effectiveMask,
 } from "./types";
 import { keyChroma, normalizeChroma } from "./chromaKey";
-import { applyColorGrade, hasColorGrade } from "./colorGrade";
+import { applyColorGrade, applyColorGradeFast, hasColorGrade } from "./colorGrade";
 import { flattenClips } from "./compound";
 import { registry } from "./media";
 import { estimateWords } from "./subtitles";
@@ -38,6 +38,10 @@ export interface RenderAssets {
    *  renderPreview garante esse estado base antes do drawFrame.
    *  Exportação NUNCA passa esta flag — caminho dela fica intacto. */
   preview?: boolean;
+  /** perf: escala do estágio de pixel (chroma/máscara/grade) em relação
+   *  ao espaço do projeto. Preview passa canvas/projeto (<1 no celular);
+   *  export não passa (=1, resolução cheia, pixel-idêntico). */
+  pixelScale?: number;
 }
 
 /** opções extras de camada (usadas pelas transições) */
@@ -414,6 +418,51 @@ function buildEvaluatedFilter(st: EvaluatedTransform, H: number, extraBlurPx?: n
   if (st.sepia > 0) parts.push(`sepia(${st.sepia})`);
   if (st.grayscale > 0) parts.push(`grayscale(${st.grayscale})`);
   return parts.length ? parts.join(" ") : "none";
+}
+
+// pool do estágio de pixel: proc/shape reusados entre frames e clipes
+// (uso é síncrono dentro de drawVisualClip — o próximo clipe só sobrescreve
+// depois que o anterior já desenhou). Antes: createElement por frame.
+let procCanvas: HTMLCanvasElement | null = null;
+let shapeCanvas: HTMLCanvasElement | null = null;
+function pooledStageCanvas(which: "proc" | "shape", w: number, h: number): HTMLCanvasElement {
+  let cv = which === "proc" ? procCanvas : shapeCanvas;
+  if (!cv) {
+    cv = document.createElement("canvas");
+    if (which === "proc") procCanvas = cv; else shapeCanvas = cv;
+  }
+  if (cv.width !== w || cv.height !== h) {
+    cv.width = w; cv.height = h; // resize já limpa pixels e estado
+  } else {
+    const c = cv.getContext("2d");
+    if (c) {
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.globalAlpha = 1;
+      c.filter = "none";
+      c.globalCompositeOperation = "source-over";
+      c.clearRect(0, 0, w, h);
+    }
+  }
+  return cv;
+}
+
+// cache de measureText por (fonte, texto): legenda estática media as
+// mesmas palavras 60×/s. Fonte que termina de carregar invalida tudo
+// (senão a largura do fallback ficava congelada).
+const measureCache = new Map<string, number>();
+let measureCacheHooked = false;
+function measureCached(ctx: CanvasRenderingContext2D, text: string): number {
+  if (!measureCacheHooked && typeof document !== "undefined" && document.fonts) {
+    measureCacheHooked = true;
+    document.fonts.addEventListener("loadingdone", () => measureCache.clear());
+  }
+  const key = ctx.font + "\n" + text;
+  const hit = measureCache.get(key);
+  if (hit !== undefined) return hit;
+  const w = ctx.measureText(text).width;
+  if (measureCache.size > 4000) measureCache.clear();
+  measureCache.set(key, w);
+  return w;
 }
 
 let offscreenPixelCanvas: HTMLCanvasElement | null = null;
@@ -1300,22 +1349,34 @@ function drawMediaLayer(
   const grade = c.colorGrade && hasColorGrade(c.colorGrade) ? c.colorGrade : null;
   if (mask || chroma || grade) {
     try {
-      const pw = Math.max(2, Math.min(1920, Math.round(dw)));
-      const ph = Math.max(2, Math.min(1920, Math.round(dh)));
-      const proc = document.createElement("canvas");
-      proc.width = pw; proc.height = ph;
+      // preview: estágio na resolução do canvas (teto ~960 no lado maior);
+      // export: escala 1 e teto 1920 de sempre (qualidade cheia).
+      // O feather da máscara escala junto (é fração de min(pw,ph)).
+      const pScale = assets.preview
+        ? Math.min(1, assets.pixelScale ?? 1, 960 / Math.max(dw, dh, 1))
+        : 1;
+      const pw = assets.preview
+        ? Math.max(2, Math.round(dw * pScale))
+        : Math.max(2, Math.min(1920, Math.round(dw)));
+      const ph = assets.preview
+        ? Math.max(2, Math.round(dh * pScale))
+        : Math.max(2, Math.min(1920, Math.round(dh)));
+      const proc = pooledStageCanvas("proc", pw, ph);
       const pctx = proc.getContext("2d", { willReadFrequently: true });
       if (pctx) {
         pctx.drawImage(d.el, src.sx, src.sy, src.sw, src.sh, 0, 0, pw, ph);
         if (chroma || grade) {
           const img = pctx.getImageData(0, 0, pw, ph);
-          if (grade) applyColorGrade(img.data, grade);
+          // preview usa o grade rápido (tabelas/cache); export, o exato
+          if (grade) {
+            if (assets.preview) applyColorGradeFast(img.data, grade);
+            else applyColorGrade(img.data, grade);
+          }
           if (chroma) keyChroma(img.data, chroma);
           pctx.putImageData(img, 0, 0);
         }
         if (mask) {
-          const shape = document.createElement("canvas");
-          shape.width = pw; shape.height = ph;
+          const shape = pooledStageCanvas("shape", pw, ph);
           const sctx = shape.getContext("2d");
           if (sctx) {
             const mw = mask.width * pw, mh = mask.height * ph;
@@ -1684,7 +1745,7 @@ function wrapWords(ctx: CanvasRenderingContext2D, tokens: string[], maxW: number
   const lines: string[][] = [];
   let line: string[] = [];
   let lineW = 0;
-  const spaceW = ctx.measureText(" ").width;
+  const spaceW = measureCached(ctx, " ");
   const flush = () => {
     if (line.length) lines.push(line);
     line = [];
@@ -1698,10 +1759,10 @@ function wrapWords(ctx: CanvasRenderingContext2D, tokens: string[], maxW: number
       if (!tok) return;
       // B-02: palavra maior que a tela quebra por caractere (não estoura)
       const chunks: string[] = [];
-      if (ctx.measureText(tok).width > maxW) {
+      if (measureCached(ctx, tok) > maxW) {
         let cur = "";
         for (const ch of tok) {
-          if (cur && ctx.measureText(cur + ch).width > maxW) {
+          if (cur && measureCached(ctx, cur + ch) > maxW) {
             chunks.push(cur);
             cur = ch;
           } else cur += ch;
@@ -1709,7 +1770,7 @@ function wrapWords(ctx: CanvasRenderingContext2D, tokens: string[], maxW: number
         if (cur) chunks.push(cur);
       } else chunks.push(tok);
       for (const chunk of chunks) {
-        const w = ctx.measureText(chunk).width;
+        const w = measureCached(ctx, chunk);
         if (line.length && lineW + spaceW + w > maxW) {
           flush();
           line = [chunk];
@@ -1788,7 +1849,7 @@ function drawTextLayer(ctx: CanvasRenderingContext2D, W: number, H: number, c: C
   ctx.font = `${style}${weight} ${size}px ${tp.font}`;
   ctx.textBaseline = "middle";
   const maxW = W * 0.88;
-  const spaceW = ctx.measureText(" ").width;
+  const spaceW = measureCached(ctx, " ");
 
   // Efeito Máquina de Escrever (Typewriter)
   const isTypewriter = c.animation?.inType === "typewriter" || tp.typewriter;
@@ -1826,7 +1887,7 @@ function drawTextLayer(ctx: CanvasRenderingContext2D, W: number, H: number, c: C
     ctx.font = `${style}${weight} ${size}px ${tp.font}`;
     let maxLineW = 0;
     for (const ln of lines) {
-      const w = ln.reduce((acc, word) => acc + ctx.measureText(word).width, 0) + spaceW * Math.max(0, ln.length - 1);
+      const w = ln.reduce((acc, word) => acc + measureCached(ctx, word), 0) + spaceW * Math.max(0, ln.length - 1);
       if (w > maxLineW) maxLineW = w;
     }
     const boxW = maxLineW + pad * 2;
@@ -1848,7 +1909,7 @@ function drawTextLayer(ctx: CanvasRenderingContext2D, W: number, H: number, c: C
   const startY = -totalH / 2 + lineH / 2;
   for (let li = 0; li < lines.length; li++) {
     const ln = lines[li];
-    const lineW = ln.reduce((acc, word) => acc + ctx.measureText(word).width, 0) + spaceW * Math.max(0, ln.length - 1);
+    const lineW = ln.reduce((acc, word) => acc + measureCached(ctx, word), 0) + spaceW * Math.max(0, ln.length - 1);
     let x: number;
     if (tp.align === "left") x = -maxW / 2;
     else if (tp.align === "right") x = maxW / 2 - lineW;
@@ -1856,7 +1917,7 @@ function drawTextLayer(ctx: CanvasRenderingContext2D, W: number, H: number, c: C
     const y = startY + li * lineH;
     for (const word of ln) {
       const tok = tokens[tokenIdx++] ?? { text: word, active: false, wp: 0, color: tp.color };
-      const wWidth = ctx.measureText(tok.text).width;
+      const wWidth = measureCached(ctx, tok.text);
       let scale = 1;
       if (tok.active) {
         if (tp.highlightAnim === "pop") {

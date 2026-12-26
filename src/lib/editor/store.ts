@@ -188,8 +188,20 @@ interface ProjectState extends Snapshot {
   removeTrack: (id: string) => void;
 }
 
+/** mídia sem os campos pesados (peaks/thumbnail) — histórico e comparação */
+function stripHeavyMedia(media: Snapshot["media"]): Snapshot["media"] {
+  return media.map((m) => {
+    if (!m.peaks && !m.thumbnail) return m;
+    const { peaks: _peaks, thumbnail: _thumb, ...rest } = m;
+    return rest;
+  });
+}
+
 function snapshotJson(s: Snapshot): string {
-  return JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media: s.media, folders: s.folders ?? [], markers: s.markers ?? [] });
+  // perf: peaks/thumbnail fora da string de comparação — ela roda a cada
+  // mudança de estado enquanto há histórico pendente (ex.: durante um
+  // arraste) e stringificar 900 números/mídia + dataURL era custo puro.
+  return JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media: stripHeavyMedia(s.media), folders: s.folders ?? [], markers: s.markers ?? [] });
 }
 
 function snap(s: ProjectState): Snapshot {
@@ -197,11 +209,7 @@ function snap(s: ProjectState): Snapshot {
   // ficam fora dos snapshots — 60 cópias deles estouravam a memória do PC
   // fraco. Ao restaurar, undo/redo reanexa peaks/thumbnail da mídia atual
   // quando ela existe; waveform sem peaks é regenerável, projeto não.
-  const media = s.media.map((m) => {
-    if (!m.peaks && !m.thumbnail) return m;
-    const { peaks: _peaks, thumbnail: _thumb, ...rest } = m;
-    return rest;
-  });
+  const media = stripHeavyMedia(s.media);
   return JSON.parse(JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media, folders: s.folders, markers: s.markers })) as Snapshot;
 }
 

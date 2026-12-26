@@ -152,3 +152,113 @@ export function applyColorGrade(rgba: Uint8ClampedArray, grade: ColorGrade): Uin
   }
   return rgba;
 }
+
+// ---------- caminho rápido (preview) ----------
+// applyColorGrade acima é o ORÁCULO exato (export usa ela — pixel
+// idêntico). Pro preview, dois atalhos com erro limitado e testado:
+// 1) só temperatura/tint/exposição = ganho por canal → tabelas de 256
+//    por canal (resultado EXATO, é a mesma conta pré-computada);
+// 2) vibrance/HSL/LUT = cache quantizado 32³ do grade INTEIRO, construído
+//    com a função exata nos representantes e lookup TRILINEAR
+//    (delta máximo testado ≤ ~6/255 em grades moderados).
+// Cache por identidade do objeto grade: editar cria objeto novo
+// (Inspector faz {...grade}), então nunca serve grade velho.
+
+interface ChannelTables { r: Uint8ClampedArray; g: Uint8ClampedArray; b: Uint8ClampedArray }
+const channelTableCache = new WeakMap<ColorGrade, ChannelTables>();
+const quantizedCache = new WeakMap<ColorGrade, Uint8ClampedArray>();
+const Q = 32; // níveis por canal no cache quantizado
+
+function channelTables(grade: ColorGrade): ChannelTables {
+  const hit = channelTableCache.get(grade);
+  if (hit) return hit;
+  const temp = clamp(grade.temperature ?? 0, -100, 100) / 100;
+  const tint = clamp(grade.tint ?? 0, -100, 100) / 100;
+  const expMul = Math.pow(2, clamp(grade.exposure ?? 0, -2, 2));
+  const gainR = expMul * (1 + temp * 0.18) * (1 + tint * 0.08);
+  const gainG = expMul * (1 - Math.abs(temp) * 0.04 - tint * 0.12);
+  const gainB = expMul * (1 - temp * 0.18) * (1 + tint * 0.08);
+  const mk = (gain: number) => {
+    const t = new Uint8ClampedArray(256);
+    for (let i = 0; i < 256; i++) t[i] = Math.round(clamp((i / 255) * gain, 0, 1) * 255);
+    return t;
+  };
+  const tables = { r: mk(gainR), g: mk(gainG), b: mk(gainB) };
+  channelTableCache.set(grade, tables);
+  return tables;
+}
+
+function quantizedGrade(grade: ColorGrade): Uint8ClampedArray {
+  const hit = quantizedCache.get(grade);
+  if (hit) return hit;
+  const buf = new Uint8ClampedArray(Q * Q * Q * 4);
+  let o = 0;
+  for (let bi = 0; bi < Q; bi++) for (let gi = 0; gi < Q; gi++) for (let ri = 0; ri < Q; ri++) {
+    buf[o++] = Math.round((ri * 255) / (Q - 1));
+    buf[o++] = Math.round((gi * 255) / (Q - 1));
+    buf[o++] = Math.round((bi * 255) / (Q - 1));
+    buf[o++] = 255;
+  }
+  applyColorGrade(buf, grade); // representantes pela função exata
+  const table = new Uint8ClampedArray(Q * Q * Q * 3);
+  for (let i = 0, j = 0; i < buf.length; i += 4, j += 3) {
+    table[j] = buf[i]; table[j + 1] = buf[i + 1]; table[j + 2] = buf[i + 2];
+  }
+  quantizedCache.set(grade, table);
+  return table;
+}
+
+/** Grade rápido pro preview (ver comentário acima). Alfa intacto. */
+export function applyColorGradeFast(rgba: Uint8ClampedArray, grade: ColorGrade): Uint8ClampedArray {
+  const vib = clamp(grade.vibrance ?? 0, -100, 100) / 100;
+  const lut = grade.lut && grade.lut.data.length >= grade.lut.size ** 3 * 3 && clamp(grade.lutIntensity ?? 1, 0, 1) > 0 ? grade.lut : null;
+  const hasHsl = !!grade.hsl && Object.values(grade.hsl).some((a) => a && (a.h || a.s || a.l));
+  if (vib === 0 && !lut && !hasHsl) {
+    const { r, g, b } = channelTables(grade);
+    for (let i = 0; i + 3 < rgba.length; i += 4) {
+      if (rgba[i + 3] === 0) continue;
+      rgba[i] = r[rgba[i]];
+      rgba[i + 1] = g[rgba[i + 1]];
+      rgba[i + 2] = b[rgba[i + 2]];
+    }
+    return rgba;
+  }
+  const table = quantizedGrade(grade);
+  const k = (Q - 1) / 255;
+  // lookup TRILINEAR (vizinho mais próximo errava até 26/255 em pixel
+  // quase cinza com vibrance; interpolar derruba pra poucos níveis)
+  const nearGray: number[] = [];
+  for (let i = 0; i + 3 < rgba.length; i += 4) {
+    if (rgba[i + 3] === 0) continue;
+    // perto do cinza a função exata é DESCONTÍNUA (matiz salta conforme o
+    // canal maior; cinza exato ganha matiz 0 com vibrance) — nenhum cache
+    // acompanha isso. Esses pixels (minoria) vão pela função exata.
+    const mx = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]);
+    const mn = Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
+    if (mx - mn <= 24) {
+      nearGray.push(i); // exato em lote no fim (1 chamada, não 1/pixel)
+      continue;
+    }
+    const pr = rgba[i] * k, pg = rgba[i + 1] * k, pb = rgba[i + 2] * k;
+    const r0 = Math.min(Q - 2, Math.floor(pr)), g0 = Math.min(Q - 2, Math.floor(pg)), b0 = Math.min(Q - 2, Math.floor(pb));
+    const fr = pr - r0, fg = pg - g0, fb = pb - b0;
+    const o000 = ((b0 * Q + g0) * Q + r0) * 3;
+    const o100 = o000 + 3, o010 = o000 + Q * 3, o110 = o010 + 3;
+    const o001 = o000 + Q * Q * 3, o101 = o001 + 3, o011 = o001 + Q * 3, o111 = o011 + 3;
+    const ir = 1 - fr, ig = 1 - fg, ib = 1 - fb;
+    // canais desenrolados (loop interno custava ~30% do lookup)
+    rgba[i] = Math.round(((table[o000] * ir + table[o100] * fr) * ig + (table[o010] * ir + table[o110] * fr) * fg) * ib
+      + ((table[o001] * ir + table[o101] * fr) * ig + (table[o011] * ir + table[o111] * fr) * fg) * fb);
+    rgba[i + 1] = Math.round(((table[o000 + 1] * ir + table[o100 + 1] * fr) * ig + (table[o010 + 1] * ir + table[o110 + 1] * fr) * fg) * ib
+      + ((table[o001 + 1] * ir + table[o101 + 1] * fr) * ig + (table[o011 + 1] * ir + table[o111 + 1] * fr) * fg) * fb);
+    rgba[i + 2] = Math.round(((table[o000 + 2] * ir + table[o100 + 2] * fr) * ig + (table[o010 + 2] * ir + table[o110 + 2] * fr) * fg) * ib
+      + ((table[o001 + 2] * ir + table[o101 + 2] * fr) * ig + (table[o011 + 2] * ir + table[o111 + 2] * fr) * fg) * fb);
+  }
+  if (nearGray.length) {
+    const batch = new Uint8ClampedArray(nearGray.length * 4);
+    nearGray.forEach((src, n) => batch.set(rgba.subarray(src, src + 4), n * 4));
+    applyColorGrade(batch, grade);
+    nearGray.forEach((dst, n) => rgba.set(batch.subarray(n * 4, n * 4 + 4), dst));
+  }
+  return rgba;
+}

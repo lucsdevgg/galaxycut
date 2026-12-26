@@ -7,7 +7,7 @@
 // rolagem do drawer nem o gesto de fechar a folha (que vive na alça).
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useProject } from "@/lib/editor/store";
 import { useT } from "@/lib/editor/i18n";
@@ -80,6 +80,12 @@ export function SpeedCurveInspector({
   const t = useT();
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<number | null>(null);
+  // perf: arraste coalescido por rAF (1 apply/frame — pointermove dispara
+  // 60–120×/s no celular e cada apply re-renderiza inspector+timeline+
+  // preview) + rect cacheado no pointerdown (sem layout por evento)
+  const rectRef = useRef<DOMRect | null>(null);
+  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const moveRafRef = useRef(0);
   const kbHistoryRef = useRef(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -98,7 +104,7 @@ export function SpeedCurveInspector({
   };
 
   const toSvg = (e: React.PointerEvent) => {
-    const rect = svgRef.current?.getBoundingClientRect();
+    const rect = rectRef.current ?? svgRef.current?.getBoundingClientRect();
     if (!rect) return { x: 0, y: 0, rect: null as DOMRect | null };
     return {
       x: ((e.clientX - rect.left) / rect.width) * W,
@@ -108,20 +114,21 @@ export function SpeedCurveInspector({
   };
 
   const movePoint = (idx: number, x: number, y: number) => {
+    const isEnd = idx === 0 || idx === points.length - 1;
+    const lo = idx > 0 ? points[idx - 1].u + 0.02 : 0;
+    const hi = idx < points.length - 1 ? points[idx + 1].u - 0.02 : 1;
+    // pontas ficam em u=0/1 (como no CapCut): só a velocidade anda
+    const u = isEnd ? points[idx].u : Math.round(Math.max(lo, Math.min(hi, uOf(x))) * 1000) / 1000;
+    const speed = snapSpeed(speedOf(y));
+    // snap não mudou nada: não aplica (apply = store+timeline+preview)
+    if (u === points[idx].u && speed === points[idx].speed) return;
     const pts = points.map((p) => ({ ...p }));
-    const isEnd = idx === 0 || idx === pts.length - 1;
-    const lo = idx > 0 ? pts[idx - 1].u + 0.02 : 0;
-    const hi = idx < pts.length - 1 ? pts[idx + 1].u - 0.02 : 1;
-    pts[idx] = {
-      ...pts[idx],
-      // pontas ficam em u=0/1 (como no CapCut): só a velocidade anda
-      u: isEnd ? pts[idx].u : Math.max(lo, Math.min(hi, uOf(x))),
-      speed: snapSpeed(speedOf(y)),
-    };
+    pts[idx] = { ...pts[idx], u, speed };
     apply(pts);
   };
 
   const onSvgDown = (e: React.PointerEvent) => {
+    rectRef.current = svgRef.current?.getBoundingClientRect() ?? null;
     const { x, y, rect } = toSvg(e);
     if (!rect) return;
     // ponto mais próximo em px reais ganha o arraste (alvo grande mesmo
@@ -164,14 +171,31 @@ export function SpeedCurveInspector({
 
   const onMove = (e: React.PointerEvent) => {
     if (dragRef.current == null) return;
-    const { x, y } = toSvg(e);
-    movePoint(dragRef.current, x, y);
+    pendingMoveRef.current = toSvg(e);
+    if (moveRafRef.current) return; // já tem frame agendado: só o último vale
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = 0;
+      const pending = pendingMoveRef.current;
+      pendingMoveRef.current = null;
+      if (pending && dragRef.current != null) movePoint(dragRef.current, pending.x, pending.y);
+    });
   };
 
   const endDrag = () => {
+    // flush: a posição final do dedo não se perde esperando o frame
+    if (moveRafRef.current) cancelAnimationFrame(moveRafRef.current);
+    moveRafRef.current = 0;
+    const pending = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (pending && dragRef.current != null) movePoint(dragRef.current, pending.x, pending.y);
     dragRef.current = null;
+    rectRef.current = null;
     setDragging(false);
   };
+
+  useEffect(() => () => {
+    if (moveRafRef.current) cancelAnimationFrame(moveRafRef.current);
+  }, []);
 
   const addPoint = () => {
     if (points.length >= MAX_CURVE_POINTS) return;
