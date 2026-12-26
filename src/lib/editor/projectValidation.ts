@@ -252,6 +252,12 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
             errors.push(`clips[${i}].colorGrade.lut: LUT inválida (tamanho/dados)`);
         }
       }
+      if (c.stabilize !== undefined) {
+        if (!isObj(c.stabilize) || !Array.isArray(c.stabilize.points) || c.stabilize.points.length > 36000)
+          errors.push(`clips[${i}].stabilize: esperado {points[<=36000], strength, zoom}`);
+        else if (!isFiniteNum(c.stabilize.strength) || !isFiniteNum(c.stabilize.zoom))
+          errors.push(`clips[${i}].stabilize.strength/zoom: esperado número`);
+      }
       if (c.text !== undefined && !isObj(c.text)) errors.push(`clips[${i}].text: esperado objeto`);
       if (c.keyframes !== undefined && !Array.isArray(c.keyframes)) errors.push(`clips[${i}].keyframes: esperado lista`);
       if (c.effects !== undefined && !Array.isArray(c.effects)) errors.push(`clips[${i}].effects: esperado lista`);

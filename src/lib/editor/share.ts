@@ -281,6 +281,7 @@ function sanitizeClip(c: Clip): Clip {
   if (out.chromaKey !== undefined) out.chromaKey = typeof out.chromaKey === "object" && out.chromaKey ? normalizeChroma(out.chromaKey) : undefined;
   if (out.colorGrade?.lut && (out.colorGrade.lut.size > 17 || !Array.isArray(out.colorGrade.lut.data) || out.colorGrade.lut.data.length !== out.colorGrade.lut.size ** 3 * 3))
     out.colorGrade = { ...out.colorGrade, lut: undefined };
+  if (out.stabilize && (!Array.isArray(out.stabilize.points) || out.stabilize.points.length > 36000)) out.stabilize = undefined;
   if (out.mask !== undefined) { const m = typeof out.mask === "object" && out.mask ? normalizeMask(out.mask) : null; out.mask = m && m.shape !== "none" ? m : undefined; }
   return out;
 }

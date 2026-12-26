@@ -11,6 +11,8 @@ import { engine } from "@/lib/editor/playback";
 import { makeClip } from "@/lib/editor/types";
 import { removeBackground } from "@/lib/editor/bgRemove";
 import { bakeBackgroundRemovedVideo } from "@/lib/editor/bgVideo";
+import { buildCorrections, estimateShift, suggestedZoom } from "@/lib/editor/stabilize";
+import { sourceTimeAt } from "@/lib/editor/timeMap";
 import { reframeTransform, saliencyCenter, type SubjectBox } from "@/lib/editor/reframe";
 import { t as tr } from "@/lib/editor/i18n";
 
@@ -118,6 +120,70 @@ async function doBgRemoveVideo() {
   }
 }
 
+async function doStabilize() {
+  const st = useProject.getState();
+  const clip = st.clips.find((c) => c.id === st.selectedId);
+  if (!clip || clip.kind !== "video" || !clip.mediaId) { toast.info(tr("stab.needVideo")); return; }
+  const blob = registry.getBlob(clip.mediaId);
+  if (!blob) { toast.error(tr("stab.fail")); return; }
+  const tid = toast.loading(tr("stab.working", { pct: 0 }));
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement("video");
+  video.muted = true; video.playsInline = true; video.src = url;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      video.onloadedmetadata = () => resolve();
+      video.onerror = () => reject(new Error("open"));
+    });
+    const W = 96;
+    const H = Math.max(16, Math.round((96 * video.videoHeight) / Math.max(1, video.videoWidth)));
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("canvas");
+    const fps = 10;
+    const total = Math.max(2, Math.round(clip.duration * fps));
+    const times: number[] = [];
+    const shifts: { dx: number; dy: number }[] = [];
+    let prev: Uint8Array | null = null;
+    for (let i = 0; i < total; i++) {
+      const rel = i / fps;
+      times.push(rel);
+      await new Promise<void>((resolve) => {
+        const done = () => { video.removeEventListener("seeked", done); resolve(); };
+        video.addEventListener("seeked", done);
+        video.currentTime = Math.max(0, sourceTimeAt(clip, rel));
+      });
+      ctx.drawImage(video, 0, 0, W, H);
+      const data = ctx.getImageData(0, 0, W, H).data;
+      const gray = new Uint8Array(W * H);
+      for (let pxI = 0; pxI < W * H; pxI++)
+        gray[pxI] = Math.round(data[pxI * 4] * 0.299 + data[pxI * 4 + 1] * 0.587 + data[pxI * 4 + 2] * 0.114);
+      if (prev) {
+        const sh = estimateShift(prev, gray, W, H, 8);
+        // conteúdo deslocou +dx => correção da câmera é o inverso acumulado
+        shifts.push({ dx: -sh.dx / W, dy: -sh.dy / H });
+      }
+      prev = gray;
+      if (i % 10 === 9) {
+        toast.loading(tr("stab.working", { pct: Math.round(((i + 1) / total) * 100) }), { id: tid });
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    const points = buildCorrections(shifts, times, 9);
+    useProject.getState().updateClip(clip.id, {
+      stabilize: { points, strength: 1, zoom: suggestedZoom(points) },
+    });
+    engine.markDirty();
+    toast.success(tr("stab.done"), { id: tid });
+  } catch (e) {
+    toast.error(tr("stab.fail"), { id: tid, description: String((e as Error)?.message ?? e) });
+  } finally {
+    video.removeAttribute("src");
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function detectSubject(clipId: string): Promise<SubjectBox | null> {
   const el = engine.getElement(clipId);
   const drawable =
@@ -202,13 +268,16 @@ export function ClipAiActions() {
     const onBg = () => void doBgRemove();
     const onRf = () => void doReframe();
     const onBgVideo = () => void doBgRemoveVideo();
+    const onStab = () => void doStabilize();
     window.addEventListener("galaxycut:bgremove", onBg);
     window.addEventListener("galaxycut:reframe", onRf);
     window.addEventListener("galaxycut:bgremove-video", onBgVideo);
+    window.addEventListener("galaxycut:stabilize", onStab);
     return () => {
       window.removeEventListener("galaxycut:bgremove", onBg);
       window.removeEventListener("galaxycut:reframe", onRf);
       window.removeEventListener("galaxycut:bgremove-video", onBgVideo);
+      window.removeEventListener("galaxycut:stabilize", onStab);
     };
   }, []);
   return null;
