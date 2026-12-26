@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useProject, usePlayback } from "@/lib/editor/store";
 import { useSettings } from "@/lib/editor/settings";
-import { Clip, FONTS, TextProps, TRANSITIONS, TransitionType, clipEnd, BLEND_MODES, normalizeCrop, type BlendMode, type MaskShape } from "@/lib/editor/types";
+import { Clip, FONTS, TextProps, TRANSITIONS, TransitionType, clipEnd, BLEND_MODES, normalizeCrop, effectiveMask, normalizeMask, type BlendMode, type MaskShape } from "@/lib/editor/types";
 import { FxTile } from "./FxTile";
 import { AlignLeft, AlignCenter, AlignRight, Bold, Italic, RotateCcw, Wand2, ArrowRightFromLine, Paintbrush, Pin, Sliders, Play, Ear, VenetianMask, Gauge, Spline, Rewind, Snowflake, VolumeX } from "lucide-react";
 import { engine } from "@/lib/editor/playback";
@@ -24,6 +24,7 @@ import { AnimationInspector } from "./AnimationInspector";
 import { EffectsInspector } from "./EffectsInspector";
 import { AudioFiltersDialog } from "./AudioFiltersDialog";
 import { VOICE_FX, PITCH_FX, type VoiceFxId, type VoiceFxParams } from "@/lib/editor/voiceFx";
+import { DEFAULT_CHROMA, normalizeChroma } from "@/lib/editor/chromaKey";
 import { SpeedCurveInspector } from "./SpeedCurveInspector";
 import { durationFor, hasSpeedCurve, isFreezeClip, normalSpeedForCurve, trimBoundsRel, trimmedTimeMap, type SpeedCurvePoint } from "@/lib/editor/timeMap";
 
@@ -363,13 +364,23 @@ function MaskBlendPicker({ clip, thumbnail, update }: { clip: Clip; thumbnail?: 
         <span className="mb-1.5 block text-xs text-zinc-400">{t("ins.mask")}</span>
         <div className="grid grid-cols-5 gap-1.5" role="group" aria-label={t("ins.mask")}>
           {masks.map((m) => (
-            <button key={m} type="button" aria-pressed={(clip.maskShape ?? "none") === m} aria-label={`${t("ins.mask")}: ${t(`ins.mask.${m}` as never)}`} title={t(`ins.mask.${m}` as never)} onClick={() => update({ maskShape: m })} className={tile((clip.maskShape ?? "none") === m)}>
+            <button key={m} type="button" aria-pressed={(clip.maskShape ?? "none") === m} aria-label={`${t("ins.mask")}: ${t(`ins.mask.${m}` as never)}`} title={t(`ins.mask.${m}` as never)} onClick={() => update({ maskShape: m, mask: m === "none" ? undefined : { ...(effectiveMask(clip) ?? normalizeMask({ shape: m })), shape: m } })} className={tile((clip.maskShape ?? "none") === m)}>
               <span className="block aspect-[4/3] overflow-hidden rounded" style={CHECKER}><PreviewFigure thumbnail={thumbnail} clipPath={MASK_CLIP_PATH[m]} /></span>
               <span className="mt-1 block truncate text-[9px] leading-tight text-zinc-300">{t(`ins.mask.${m}` as never)}</span>
             </button>
           ))}
         </div>
       </div>
+      {effectiveMask(clip) && (() => { const m = effectiveMask(clip)!; const set = (patch: Partial<typeof m>) => update({ mask: { ...m, ...patch } }); return (
+        <div className="space-y-2.5">
+          <SliderRow label={t("ins.maskFeather")} value={m.feather} min={0} max={0.5} step={0.01} onChange={(v) => set({ feather: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <SliderRow label={t("ins.maskX")} value={m.x} min={0} max={1} step={0.01} onChange={(v) => set({ x: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <SliderRow label={t("ins.maskY")} value={m.y} min={0} max={1} step={0.01} onChange={(v) => set({ y: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <SliderRow label={t("ins.maskW")} value={m.width} min={0.1} max={2} step={0.02} onChange={(v) => set({ width: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <SliderRow label={t("ins.maskH")} value={m.height} min={0.1} max={2} step={0.02} onChange={(v) => set({ height: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <SliderRow label={t("ins.maskRot")} value={m.rotation} min={-180} max={180} step={1} onChange={(v) => set({ rotation: v })} fmt={(v) => `${v}°`} />
+          <ToggleRow label={t("ins.maskInvert")} checked={!!m.invert} onChange={(v) => update({ mask: { ...m, invert: v } })} />
+        </div> ); })()}
       <div>
         <span className="mb-1.5 block text-xs text-zinc-400">{t("ins.blend")}</span>
         <div className="grid grid-cols-4 gap-1.5" role="group" aria-label={t("ins.blend")}>
@@ -683,7 +694,7 @@ function ClipInspector({ clip }: { clip: Clip }) {
       {(clip.kind === "video" || clip.kind === "image") && (
         <Section
           title={t("ins.transform")}
-          onReset={() => update({ x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: undefined, flipH: false, flipV: false, blendMode: "normal", maskShape: "none" })}
+          onReset={() => update({ x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: undefined, flipH: false, flipV: false, blendMode: "normal", maskShape: "none", mask: undefined, chromaKey: undefined })}
         >
           <SliderRow label="Posição X" value={clip.x} min={-1} max={1} step={0.01} onChange={(v) => update({ x: v }, false)} />
           <SliderRow label="Posição Y" value={clip.y} min={-1} max={1} step={0.01} onChange={(v) => update({ y: v }, false)} />
@@ -700,6 +711,21 @@ function ClipInspector({ clip }: { clip: Clip }) {
 
         </Section>
       )}
+
+      {/* ---------- FUNDO: chroma key + remover fundo IA (Fase 2) ---------- */}
+      {(clip.kind === "video" || clip.kind === "image") && (() => { const ck = normalizeChroma(clip.chromaKey ?? DEFAULT_CHROMA); const setCk = (patch: Partial<typeof ck>, hist = false) => update({ chromaKey: { ...ck, ...patch } }, hist); return (
+        <Section title={t("ins.background")}>
+          <ToggleRow label={t("ins.chroma")} checked={ck.enabled} onChange={(v) => setCk({ enabled: v }, true)} />
+          {ck.enabled && (<>
+            <ColorRow label={t("ins.chromaColor")} value={ck.color} swatches={["#00b140", "#00ff00", "#0000ff", "#0047bb", "#ffffff", "#000000"]} onChange={(v) => setCk({ color: v })} />
+            <SliderRow label={t("ins.chromaTol")} value={ck.tolerance} min={0} max={1} step={0.01} onChange={(v) => setCk({ tolerance: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+            <SliderRow label={t("ins.chromaSoft")} value={ck.smoothness} min={0} max={1} step={0.01} onChange={(v) => setCk({ smoothness: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+            <SliderRow label={t("ins.chromaSpill")} value={ck.spill} min={0} max={1} step={0.01} onChange={(v) => setCk({ spill: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+          </>)}
+          <Button size="sm" variant="outline" className="h-8 w-full text-xs" onClick={() => window.dispatchEvent(new CustomEvent("galaxycut:bgremove"))}>{t("bg.removeFrame")}</Button>
+          {clip.kind === "video" && <Button size="sm" variant="outline" className="h-8 w-full text-xs" onClick={() => window.dispatchEvent(new CustomEvent("galaxycut:bgremove-video"))}>{t("bg.removeVideo")}</Button>}
+          <p className="text-[10px] leading-relaxed text-zinc-500">{t("bg.videoHint")}</p>
+        </Section> ); })()}
 
       {/* ---------- FILTROS ---------- */}
       {(clip.kind === "video" || clip.kind === "image") && (
