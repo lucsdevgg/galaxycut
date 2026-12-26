@@ -2,6 +2,8 @@
 import type { VoiceFxId, VoiceFxParams } from "./voiceFx";
 import type { ChromaKeyParams } from "./chromaKey";
 import type { ColorGrade } from "./colorGrade";
+import { sampleCorrection, type StabilizeData } from "./stabilize";
+export type { StabilizeData, StabilizePoint } from "./stabilize";
 export type { ColorGrade, HslRange, HslAdjust, LutData } from "./colorGrade";
 export type { ChromaKeyParams } from "./chromaKey";
 import { trimmedTimeMap, type SpeedCurvePoint } from "./timeMap";
@@ -597,6 +599,8 @@ export interface Clip {
   chromaKey?: ChromaKeyParams;
   /** Fase 3: temperatura/tint/exposição/vibrance/HSL/LUT .cube */
   colorGrade?: ColorGrade;
+  /** Fase 4: estabilização (correções densas + força + zoom de margem) */
+  stabilize?: StabilizeData;
   volumeEnvelope?: VolumePoint[];
   duckUnderVoice?: boolean;
 }
@@ -1087,6 +1091,7 @@ export function cloneClip(c: Clip, patch: Partial<Clip> = {}): Clip {
     colorGrade: merged.colorGrade ? { ...merged.colorGrade,
       hsl: merged.colorGrade.hsl ? Object.fromEntries(Object.entries(merged.colorGrade.hsl).map(([k, v]) => [k, v ? { ...v } : v])) : undefined,
       lut: merged.colorGrade.lut ? { ...merged.colorGrade.lut, data: [...merged.colorGrade.lut.data] } : undefined } : undefined,
+    stabilize: merged.stabilize ? { ...merged.stabilize, points: merged.stabilize.points.map((pt) => ({ ...pt })) } : undefined,
     volumeEnvelope: merged.volumeEnvelope?.map((v) => ({ ...v })),
     speedCurve: merged.speedCurve?.map((pt) => ({ ...pt })),
     text: merged.text ? { ...merged.text, words: merged.text.words?.map((w) => ({ ...w })) } : undefined,
@@ -1125,6 +1130,13 @@ export function sliceClip(c: Clip, relStart: number, relEnd: number, patch: Part
     transitionIn: atStart ? c.transitionIn : undefined,
     ...patch,
   });
+  if (out.stabilize?.points?.length) {
+    // pontos rebaseados pro pedaço (interpola nas pontas via amostra)
+    const kept = out.stabilize.points.filter((pt) => pt.t >= rs && pt.t <= re)
+      .map((pt) => ({ ...pt, t: pt.t - rs }));
+    out.stabilize = { ...out.stabilize, points: kept.length >= 2 ? kept : [
+      { t: 0, dx: 0, dy: 0 }, { t: dur, dx: 0, dy: 0 }] };
+  }
   if (out.animation) {
     out.animation = {
       ...out.animation,
@@ -1608,6 +1620,15 @@ export function evaluateClipState(c: Clip, t: number): EvaluatedTransform {
         extraScaleY *= 1 - 0.1 * Math.sin(phase * 3.2);
         break;
     }
+  }
+
+  // Fase 4: estabilização — correção interpolada vira deslocamento
+  // (dx é fração da largura; extraDx é em meias-larguras, daí ×2)
+  if (c.stabilize?.points?.length) {
+    const corr = sampleCorrection(c.stabilize, tRel);
+    extraDx += corr.dx * 2;
+    extraDy += corr.dy * 2;
+    extraScale *= 1 + Math.max(0, Math.min(0.3, c.stabilize.zoom || 0)) * Math.max(0, Math.min(1, c.stabilize.strength));
   }
 
   // 5. Efeitos contínuos de movimento (Shake / Flash)

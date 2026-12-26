@@ -758,6 +758,14 @@ function ClipInspector({ clip }: { clip: Clip }) {
           <MaskBlendPicker clip={clip} thumbnail={thumbnail} update={update} />
           <ToggleRow label={t("ins.flipH")} checked={!!clip.flipH} onChange={(v) => update({ flipH: v })} />
           <ToggleRow label={t("ins.flipV")} checked={!!clip.flipV} onChange={(v) => update({ flipV: v })} />
+          {clip.kind === "video" && (<>
+            <Button size="sm" variant="outline" className="h-8 w-full text-xs" onClick={() => window.dispatchEvent(new CustomEvent("galaxycut:stabilize"))}>{t("ins.stabilize")}</Button>
+            {clip.stabilize && (<>
+              <SliderRow label={t("ins.stabilizeStrength")} value={clip.stabilize.strength} min={0} max={1} step={0.01}
+                onChange={(v) => update({ stabilize: { ...clip.stabilize!, strength: v } }, false)} fmt={(v) => `${Math.round(v * 100)}%`} />
+              <Button size="sm" variant="outline" className="h-8 w-full text-xs" onClick={() => update({ stabilize: undefined })}>{t("ins.stabilizeRemove")}</Button>
+            </>)}
+          </>)}
 
         </Section>
       )}
