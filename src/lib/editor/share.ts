@@ -5,7 +5,8 @@
 "use client";
 
 import type { Clip, MediaFolder, MediaMeta, ProjectMeta, Track } from "./types";
-import { uid } from "./types";
+import { normalizeMask, uid } from "./types";
+import { normalizeChroma } from "./chromaKey";
 import { sortedCurve } from "./timeMap";
 
 export type ShareLevel = "view" | "edit" | "copy";
@@ -276,6 +277,9 @@ function sanitizeClip(c: Clip): Clip {
     }
   }
   if (out.reversed !== undefined && typeof out.reversed !== "boolean") out.reversed = undefined;
+  // Fase 2: chroma/máscara saneados (normalize clampa; forma inválida some)
+  if (out.chromaKey !== undefined) out.chromaKey = typeof out.chromaKey === "object" && out.chromaKey ? normalizeChroma(out.chromaKey) : undefined;
+  if (out.mask !== undefined) { const m = typeof out.mask === "object" && out.mask ? normalizeMask(out.mask) : null; out.mask = m && m.shape !== "none" ? m : undefined; }
   return out;
 }
 

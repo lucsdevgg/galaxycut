@@ -1,5 +1,7 @@
 // GalaxyCut — tipos do projeto de edição
 import type { VoiceFxId, VoiceFxParams } from "./voiceFx";
+import type { ChromaKeyParams } from "./chromaKey";
+export type { ChromaKeyParams } from "./chromaKey";
 import { trimmedTimeMap, type SpeedCurvePoint } from "./timeMap";
 export type { SpeedCurvePoint } from "./timeMap";
 
@@ -487,6 +489,36 @@ export function blendToComposite(m?: BlendMode): GlobalCompositeOperation {
 }
 
 export type MaskShape = "none" | "circle" | "rounded" | "diamond" | "triangle";
+/** Fase 2: máscara completa — centro/tamanho em fração do clipe desenhado,
+ *  feather em fração de min(dw,dh): unidades relativas = paridade
+ *  preview reduzido × export full. */
+export interface ClipMask {
+  shape: MaskShape;
+  x: number; // centro 0..1
+  y: number;
+  width: number; // fração 0.05..2
+  height: number;
+  rotation: number; // graus
+  feather: number; // 0..0.5
+  invert?: boolean;
+}
+export function normalizeMask(m?: Partial<ClipMask> | null): ClipMask {
+  const num=(v:unknown,d:number,lo:number,hi:number)=>Math.max(lo,Math.min(hi,typeof v==="number"&&Number.isFinite(v)?v:d));
+  const shapes:MaskShape[]=["none","circle","rounded","diamond","triangle"];
+  return {
+    shape: shapes.includes(m?.shape as MaskShape)?(m!.shape as MaskShape):"none",
+    x:num(m?.x,0.5,-0.5,1.5), y:num(m?.y,0.5,-0.5,1.5),
+    width:num(m?.width,1,0.05,2), height:num(m?.height,1,0.05,2),
+    rotation:num(m?.rotation,0,-180,180), feather:num(m?.feather,0,0,0.5),
+    invert:!!m?.invert,
+  };
+}
+/** Máscara efetiva: `mask` novo manda; `maskShape` legado sintetiza. */
+export function effectiveMask(c: Pick<Clip,"mask"|"maskShape">): ClipMask | null {
+  if (c.mask) { const m=normalizeMask(c.mask); return m.shape==="none"?null:m; }
+  if (c.maskShape && c.maskShape!=="none") return normalizeMask({shape:c.maskShape});
+  return null;
+}
 export interface VolumePoint { time: number; value: number }
 export function volumeAt(c: Pick<Clip,"volume"|"volumeEnvelope"|"start">, t: number): number {
   const pts=[...(c.volumeEnvelope||[])].sort((a,b)=>a.time-b.time);
@@ -557,6 +589,10 @@ export interface Clip {
   flipV?: boolean;
   blendMode?: BlendMode;
   maskShape?: MaskShape;
+  /** Fase 2: máscara completa (feather/posição/tamanho/rotação/inverter) */
+  mask?: ClipMask;
+  /** Fase 2: chroma key (cor/tolerância/suavidade/spill) */
+  chromaKey?: ChromaKeyParams;
   volumeEnvelope?: VolumePoint[];
   duckUnderVoice?: boolean;
 }
@@ -1042,6 +1078,8 @@ export function cloneClip(c: Clip, patch: Partial<Clip> = {}): Clip {
     keyframes: merged.keyframes?.map((k) => ({ ...k })),
     effects: merged.effects?.map((e) => ({ ...e, params: e.params ? { ...e.params } : undefined })),
     crop: merged.crop ? { ...merged.crop } : undefined,
+    mask: merged.mask ? { ...merged.mask } : undefined,
+    chromaKey: merged.chromaKey ? { ...merged.chromaKey } : undefined,
     volumeEnvelope: merged.volumeEnvelope?.map((v) => ({ ...v })),
     speedCurve: merged.speedCurve?.map((pt) => ({ ...pt })),
     text: merged.text ? { ...merged.text, words: merged.text.words?.map((w) => ({ ...w })) } : undefined,

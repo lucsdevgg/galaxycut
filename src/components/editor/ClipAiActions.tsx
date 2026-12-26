@@ -10,6 +10,7 @@ import { registry } from "@/lib/editor/media";
 import { engine } from "@/lib/editor/playback";
 import { makeClip } from "@/lib/editor/types";
 import { removeBackground } from "@/lib/editor/bgRemove";
+import { bakeBackgroundRemovedVideo } from "@/lib/editor/bgVideo";
 import { reframeTransform, saliencyCenter, type SubjectBox } from "@/lib/editor/reframe";
 import { t as tr } from "@/lib/editor/i18n";
 
@@ -74,6 +75,44 @@ async function doBgRemove() {
       id: tid,
       description: clip.kind === "video" ? tr("bg.videoFrame") : undefined,
     });
+  } catch (e) {
+    toast.error(tr("bg.fail"), { id: tid, description: String((e as Error)?.message ?? e) });
+  }
+}
+
+async function doBgRemoveVideo() {
+  const st = useProject.getState();
+  const clip = st.clips.find((c) => c.id === st.selectedId);
+  if (!clip || clip.kind !== "video" || !clip.mediaId) {
+    toast.info(tr("bg.needImage"));
+    return;
+  }
+  const blob = registry.getBlob(clip.mediaId);
+  if (!blob) { toast.error(tr("bg.fail")); return; }
+  const tid = toast.loading(tr("bg.videoWorking", { pct: 0 }));
+  try {
+    const cut = await bakeBackgroundRemovedVideo(clip, blob, {
+      fps: Math.min(30, st.project.fps || 30),
+      onProgress: (pct) => toast.loading(tr("bg.videoWorking", { pct: Math.round(pct * 100) }), { id: tid }),
+    });
+    const meta = await registry.importFile(cut, `recorte-video-${Date.now()}.webm`);
+    const cur = useProject.getState();
+    cur.addMedia(meta);
+    const trackId = cur.tracks.find((x) => x.id === "V3")?.id ?? cur.tracks.find((x) => x.kind === "video")?.id;
+    if (trackId) {
+      // original vira só áudio; recorte com alfa entra por cima (1 undo
+      // do addClip cobre a entrada; videoHidden sem histórico extra)
+      cur.updateClip(clip.id, { videoHidden: true }, { history: false });
+      cur.addClip(makeClip({
+        kind: "video", mediaId: meta.id, trackId,
+        start: clip.start, duration: clip.duration,
+        inPoint: 0, outPoint: clip.duration,
+        x: clip.x, y: clip.y, scale: clip.scale, rotation: clip.rotation,
+        muted: true, volume: 0,
+      }));
+    }
+    engine.markDirty();
+    toast.success(tr("bg.videoDone"), { id: tid });
   } catch (e) {
     toast.error(tr("bg.fail"), { id: tid, description: String((e as Error)?.message ?? e) });
   }
@@ -162,11 +201,14 @@ export function ClipAiActions() {
   useEffect(() => {
     const onBg = () => void doBgRemove();
     const onRf = () => void doReframe();
+    const onBgVideo = () => void doBgRemoveVideo();
     window.addEventListener("galaxycut:bgremove", onBg);
     window.addEventListener("galaxycut:reframe", onRf);
+    window.addEventListener("galaxycut:bgremove-video", onBgVideo);
     return () => {
       window.removeEventListener("galaxycut:bgremove", onBg);
       window.removeEventListener("galaxycut:reframe", onRf);
+      window.removeEventListener("galaxycut:bgremove-video", onBgVideo);
     };
   }, []);
   return null;

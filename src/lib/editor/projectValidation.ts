@@ -219,6 +219,26 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
           }
         }
       }
+      // Fase 2: chroma/máscara forjados são recusados com campo nomeado
+      if (c.chromaKey !== undefined) {
+        if (!isObj(c.chromaKey)) errors.push(`clips[${i}].chromaKey: esperado objeto`);
+        else {
+          if (typeof c.chromaKey.enabled !== "boolean") errors.push(`clips[${i}].chromaKey.enabled: esperado booleano`);
+          if (typeof c.chromaKey.color !== "string" || !/^#[0-9a-f]{6}$/i.test(c.chromaKey.color)) errors.push(`clips[${i}].chromaKey.color: esperado #rrggbb`);
+          for (const f of ["tolerance", "smoothness", "spill"] as const)
+            if (!isFiniteNum(c.chromaKey[f]) || (c.chromaKey[f] as number) < 0 || (c.chromaKey[f] as number) > 1)
+              errors.push(`clips[${i}].chromaKey.${f}: esperado número entre 0 e 1`);
+        }
+      }
+      if (c.mask !== undefined) {
+        if (!isObj(c.mask)) errors.push(`clips[${i}].mask: esperado objeto`);
+        else {
+          if (!["none","circle","rounded","diamond","triangle"].includes(c.mask.shape as string)) errors.push(`clips[${i}].mask.shape: forma desconhecida`);
+          for (const f of ["x","y","width","height","rotation","feather"] as const)
+            if (!isFiniteNum(c.mask[f])) errors.push(`clips[${i}].mask.${f}: esperado número`);
+          if (isFiniteNum(c.mask.feather) && ((c.mask.feather as number) < 0 || (c.mask.feather as number) > 0.5)) errors.push(`clips[${i}].mask.feather: esperado entre 0 e 0.5`);
+        }
+      }
       if (c.text !== undefined && !isObj(c.text)) errors.push(`clips[${i}].text: esperado objeto`);
       if (c.keyframes !== undefined && !Array.isArray(c.keyframes)) errors.push(`clips[${i}].keyframes: esperado lista`);
       if (c.effects !== undefined && !Array.isArray(c.effects)) errors.push(`clips[${i}].effects: esperado lista`);
