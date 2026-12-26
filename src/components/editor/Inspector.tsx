@@ -25,6 +25,7 @@ import { EffectsInspector } from "./EffectsInspector";
 import { AudioFiltersDialog } from "./AudioFiltersDialog";
 import { VOICE_FX, PITCH_FX, type VoiceFxId, type VoiceFxParams } from "@/lib/editor/voiceFx";
 import { DEFAULT_CHROMA, normalizeChroma } from "@/lib/editor/chromaKey";
+import { HSL_RANGES, parseCube, type ColorGrade, type HslRange } from "@/lib/editor/colorGrade";
 import { SpeedCurveInspector } from "./SpeedCurveInspector";
 import { durationFor, hasSpeedCurve, isFreezeClip, normalSpeedForCurve, trimBoundsRel, trimmedTimeMap, type SpeedCurvePoint } from "@/lib/editor/timeMap";
 
@@ -398,6 +399,55 @@ function MaskBlendPicker({ clip, thumbnail, update }: { clip: Clip; thumbnail?: 
   );
 }
 
+const HSL_COLORS: Record<HslRange, string> = { red: "#ef4444", orange: "#f97316", yellow: "#eab308", green: "#22c55e", aqua: "#06b6d4", blue: "#3b82f6", purple: "#a855f7", magenta: "#ec4899" };
+function ColorGradeControls({ clip, update }: { clip: Clip; update: (patch: Partial<Clip>, history?: boolean) => void }) {
+  const t = useT();
+  const [range, setRange] = useState<HslRange>("red");
+  const grade: ColorGrade = clip.colorGrade ?? {};
+  const set = (patch: Partial<ColorGrade>) => update({ colorGrade: { ...grade, ...patch } }, false);
+  const adj = grade.hsl?.[range] ?? { h: 0, s: 0, l: 0 };
+  const setAdj = (patch: Partial<typeof adj>) => set({ hsl: { ...grade.hsl, [range]: { ...adj, ...patch } } });
+  const pct = (v: number) => `${Math.round(v)}`;
+  return (
+    <div className="space-y-2.5">
+      <SliderRow label={t("ins.temperature")} value={grade.temperature ?? 0} min={-100} max={100} step={1} onChange={(v) => set({ temperature: v })} fmt={pct} />
+      <SliderRow label={t("ins.tint")} value={grade.tint ?? 0} min={-100} max={100} step={1} onChange={(v) => set({ tint: v })} fmt={pct} />
+      <SliderRow label={t("ins.exposure")} value={grade.exposure ?? 0} min={-2} max={2} step={0.05} onChange={(v) => set({ exposure: v })} fmt={(v) => `${v.toFixed(2)} EV`} />
+      <SliderRow label={t("ins.vibrance")} value={grade.vibrance ?? 0} min={-100} max={100} step={1} onChange={(v) => set({ vibrance: v })} fmt={pct} />
+      <div>
+        <span className="mb-1.5 block text-xs text-zinc-400">{t("ins.hsl")}</span>
+        <div className="flex gap-1.5" role="group" aria-label={t("ins.hsl")}>
+          {HSL_RANGES.map((r) => (
+            <button key={r} type="button" aria-label={r} aria-pressed={range === r} title={r} onClick={() => setRange(r)}
+              className={`h-6 flex-1 rounded-md border transition ${range === r ? "border-white ring-1 ring-[var(--gc-accent)]" : "border-zinc-700"}`}
+              style={{ backgroundColor: HSL_COLORS[r] }} />
+          ))}
+        </div>
+      </div>
+      <SliderRow label={t("ins.hslHue")} value={adj.h} min={-100} max={100} step={1} onChange={(v) => setAdj({ h: v })} fmt={pct} />
+      <SliderRow label={t("ins.hslSat")} value={adj.s} min={-100} max={100} step={1} onChange={(v) => setAdj({ s: v })} fmt={pct} />
+      <SliderRow label={t("ins.hslLum")} value={adj.l} min={-100} max={100} step={1} onChange={(v) => setAdj({ l: v })} fmt={pct} />
+      <label className="flex h-8 w-full cursor-pointer items-center justify-center rounded-md border border-[#2a3546] text-xs text-zinc-300 transition hover:border-[var(--gc-accent)]">
+        {grade.lut ? `LUT: ${grade.lut.name}` : t("ins.lutImport")}
+        <input type="file" accept=".cube" className="hidden" onChange={async (e) => {
+          const f = e.target.files?.[0]; e.target.value = "";
+          if (!f) return;
+          try {
+            const lut = parseCube(await f.text(), f.name.replace(/\.cube$/i, ""));
+            useProject.getState().pushHistory();
+            update({ colorGrade: { ...grade, lut, lutIntensity: grade.lutIntensity ?? 1 } }, false);
+            engine.markDirty();
+          } catch { toast.error(t("ins.lutFail")); }
+        }} />
+      </label>
+      {grade.lut && (<>
+        <SliderRow label={t("ins.lutIntensity")} value={grade.lutIntensity ?? 1} min={0} max={1} step={0.01} onChange={(v) => set({ lutIntensity: v })} fmt={(v) => `${Math.round(v * 100)}%`} />
+        <Button size="sm" variant="outline" className="h-8 w-full text-xs" onClick={() => update({ colorGrade: { ...grade, lut: undefined } })}>{t("ins.lutRemove")}</Button>
+      </>)}
+    </div>
+  );
+}
+
 function ClipInspector({ clip }: { clip: Clip }) {
   const t = useT();
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -731,7 +781,7 @@ function ClipInspector({ clip }: { clip: Clip }) {
       {(clip.kind === "video" || clip.kind === "image") && (
         <Section
           title={t("ins.filters")}
-          onReset={() => update({ brightness: 1, contrast: 1, saturation: 1, blur: 0, hue: 0, sepia: 0, grayscale: 0 })}
+          onReset={() => update({ brightness: 1, contrast: 1, saturation: 1, blur: 0, hue: 0, sepia: 0, grayscale: 0, colorGrade: undefined })}
         >
           <SliderRow label={t("ins.brightness")} value={clip.brightness} min={0.2} max={2} step={0.02} onChange={(v) => update({ brightness: v }, false)} fmt={(v) => `${Math.round(v * 100)}%`} />
           <SliderRow label={t("ins.contrast")} value={clip.contrast} min={0.2} max={2} step={0.02} onChange={(v) => update({ contrast: v }, false)} fmt={(v) => `${Math.round(v * 100)}%`} />
@@ -740,6 +790,7 @@ function ClipInspector({ clip }: { clip: Clip }) {
           <SliderRow label={t("ins.hue")} value={clip.hue} min={-180} max={180} step={1} onChange={(v) => update({ hue: v }, false)} fmt={(v) => `${v}°`} />
           <SliderRow label={t("ins.sepia")} value={clip.sepia} min={0} max={1} step={0.02} onChange={(v) => update({ sepia: v }, false)} fmt={(v) => `${Math.round(v * 100)}%`} />
           <SliderRow label={t("ins.grayscale")} value={clip.grayscale} min={0} max={1} step={0.02} onChange={(v) => update({ grayscale: v }, false)} fmt={(v) => `${Math.round(v * 100)}%`} />
+          <ColorGradeControls clip={clip} update={update} />
         </Section>
       )}
 

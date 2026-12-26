@@ -239,6 +239,19 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
           if (isFiniteNum(c.mask.feather) && ((c.mask.feather as number) < 0 || (c.mask.feather as number) > 0.5)) errors.push(`clips[${i}].mask.feather: esperado entre 0 e 0.5`);
         }
       }
+      if (c.colorGrade !== undefined) {
+        if (!isObj(c.colorGrade)) errors.push(`clips[${i}].colorGrade: esperado objeto`);
+        else {
+          for (const f of ["temperature","tint","vibrance"] as const)
+            if (c.colorGrade[f] !== undefined && (!isFiniteNum(c.colorGrade[f]) || Math.abs(c.colorGrade[f] as number) > 100))
+              errors.push(`clips[${i}].colorGrade.${f}: esperado entre -100 e 100`);
+          if (c.colorGrade.exposure !== undefined && (!isFiniteNum(c.colorGrade.exposure) || Math.abs(c.colorGrade.exposure as number) > 2))
+            errors.push(`clips[${i}].colorGrade.exposure: esperado entre -2 e 2`);
+          const lut = c.colorGrade.lut as { size?: unknown; data?: unknown } | undefined;
+          if (lut !== undefined && (!isObj(lut) || !isFiniteNum(lut.size) || (lut.size as number) < 2 || (lut.size as number) > 17 || !Array.isArray(lut.data) || lut.data.length !== (lut.size as number) ** 3 * 3))
+            errors.push(`clips[${i}].colorGrade.lut: LUT inválida (tamanho/dados)`);
+        }
+      }
       if (c.text !== undefined && !isObj(c.text)) errors.push(`clips[${i}].text: esperado objeto`);
       if (c.keyframes !== undefined && !Array.isArray(c.keyframes)) errors.push(`clips[${i}].keyframes: esperado lista`);
       if (c.effects !== undefined && !Array.isArray(c.effects)) errors.push(`clips[${i}].effects: esperado lista`);

@@ -17,6 +17,7 @@ import {
   effectiveMask,
 } from "./types";
 import { keyChroma, normalizeChroma } from "./chromaKey";
+import { applyColorGrade, hasColorGrade } from "./colorGrade";
 import { registry } from "./media";
 import { estimateWords } from "./subtitles";
 import { useSettings } from "./settings";
@@ -1294,7 +1295,8 @@ function drawMediaLayer(
   let postClip: Clip = c;
   const mask = effectiveMask(c);
   const chroma = c.chromaKey?.enabled ? normalizeChroma(c.chromaKey) : null;
-  if (mask || chroma) {
+  const grade = c.colorGrade && hasColorGrade(c.colorGrade) ? c.colorGrade : null;
+  if (mask || chroma || grade) {
     try {
       const pw = Math.max(2, Math.min(1920, Math.round(dw)));
       const ph = Math.max(2, Math.min(1920, Math.round(dh)));
@@ -1303,9 +1305,10 @@ function drawMediaLayer(
       const pctx = proc.getContext("2d", { willReadFrequently: true });
       if (pctx) {
         pctx.drawImage(d.el, src.sx, src.sy, src.sw, src.sh, 0, 0, pw, ph);
-        if (chroma) {
+        if (chroma || grade) {
           const img = pctx.getImageData(0, 0, pw, ph);
-          keyChroma(img.data, chroma);
+          if (grade) applyColorGrade(img.data, grade);
+          if (chroma) keyChroma(img.data, chroma);
           pctx.putImageData(img, 0, 0);
         }
         if (mask) {
