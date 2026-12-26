@@ -53,19 +53,23 @@ export function flattenClips(clips: Clip[], depth = 0): Clip[] {
   const out: Clip[] = [];
   for (const c of clips) {
     if (c.kind !== "compound" || !c.children?.length) { out.push(c); continue; }
-    const expanded = c.children.map((ch) =>
-      cloneClip(ch, {
-        start: c.start + ch.start,
-        duration: Math.min(ch.duration, Math.max(0.001, c.duration - ch.start)),
-        x: ch.x + c.x,
-        y: ch.y + c.y,
-        scale: ch.scale * c.scale,
-        rotation: ch.rotation + c.rotation,
-        opacity: ch.opacity * c.opacity,
-        volume: ch.volume * c.volume,
-        muted: ch.muted || c.muted,
-      })
-    ).filter((ch) => ch.duration > 0.001 && ch.start < c.start + c.duration);
+    // achatamento RASO: só os campos compostos mudam; referências
+    // aninhadas (colorGrade, speedCurve, mask…) são compartilhadas —
+    // os consumidores (render/áudio/export) são read-only e os caches
+    // por identidade (tabela da curva, cache do grade) sobrevivem.
+    // cloneClip profundo aqui quebrava esses caches a cada frame.
+    const expanded = c.children.map((ch) => ({
+      ...ch,
+      start: c.start + ch.start,
+      duration: Math.min(ch.duration, Math.max(0.001, c.duration - ch.start)),
+      x: ch.x + c.x,
+      y: ch.y + c.y,
+      scale: ch.scale * c.scale,
+      rotation: ch.rotation + c.rotation,
+      opacity: ch.opacity * c.opacity,
+      volume: ch.volume * c.volume,
+      muted: ch.muted || c.muted,
+    })).filter((ch) => ch.duration > 0.001 && ch.start < c.start + c.duration);
     out.push(...flattenClips(expanded, depth + 1));
   }
   return out;

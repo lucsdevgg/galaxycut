@@ -126,13 +126,18 @@ function videoCodecCandidates(format: OfflineOptions["format"], W: number, H: nu
 async function pickVideoCodec(format: OfflineOptions["format"], W: number, H: number, fps: number, bitrate: number): Promise<VideoCodecPick | null> {
   for (const cand of videoCodecCandidates(format, W, H, fps)) {
     try {
-      const support = await WC.VideoEncoder.isConfigSupported({
-        codec: cand.webcodecs,
-        width: W,
-        height: H,
-        bitrate,
-        framerate: fps,
-      });
+      const base = { codec: cand.webcodecs, width: W, height: H, bitrate, framerate: fps };
+      // sonda JÁ com prefer-hardware (a config real também usa): sem isso
+      // o navegador podia aprovar no software e codificar lento no celular
+      let support = await WC.VideoEncoder.isConfigSupported({
+        ...base,
+        hardwareAcceleration: "prefer-hardware",
+      } as VideoEncoderConfig);
+      if (!support?.supported) {
+        // aparelho sem encoder de hardware: não perde o export offline,
+        // só cai pro software (preferência, não exigência)
+        support = await WC.VideoEncoder.isConfigSupported(base);
+      }
       if (support?.supported) return cand;
     } catch {
       /* tenta o próximo */
@@ -573,7 +578,8 @@ export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult
     bitrate: opts.bitrate,
     framerate: fps,
     latencyMode: "quality",
-  });
+    hardwareAcceleration: "prefer-hardware",
+  } as VideoEncoderConfig);
 
   if (audioCodecPick && audioBuffer) {
     try {
@@ -609,6 +615,7 @@ export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult
   const total = Math.max(1, Math.ceil(duration * fps));
   const frameDur = 1 / fps;
   const startedAt = performance.now();
+  let lastYieldAt = startedAt;
   let encodedFps = 0;
 
   const activeAt = (t: number) =>
@@ -664,9 +671,12 @@ export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult
       throwIfCancelled();
     }
 
-    // progresso + fôlego pra UI (a cada quadro um yield barato)
+    // progresso a cada 2 quadros; YIELD por orçamento de tempo (~40ms),
+    // não a cada 2 quadros — setTimeout(0) tem piso de ~1–4ms e em
+    // export rápido ele virava o gargalo (backpressure acima continua)
     if (i % 2 === 0 || i === total - 1) {
-      const elapsed = (performance.now() - startedAt) / 1000;
+      const nowMs = performance.now();
+      const elapsed = (nowMs - startedAt) / 1000;
       encodedFps = elapsed > 0.5 ? i / elapsed : fps;
       const eta = encodedFps > 0 ? (total - 1 - i) / encodedFps : undefined;
       onProgress0(opts, 0.15 + 0.8 * ((i + 1) / total), {
@@ -676,7 +686,10 @@ export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult
         etaSec: eta,
         speed: encodedFps / fps,
       });
-      await new Promise((r) => setTimeout(r, 0));
+      if (nowMs - lastYieldAt >= 40) {
+        lastYieldAt = nowMs;
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
   }
 

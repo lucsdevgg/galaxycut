@@ -277,13 +277,24 @@ function startClipDrag(
   };
   autoScrollRaf = requestAnimationFrame(stepDragAutoScroll);
 
+  // coalesce pointermove por rAF: 1 aplicação/frame (o evento dispara
+  // 60–120×/s e cada aplicação mexe na store + timeline inteira)
+  let moveRaf = 0;
   const onMove = (ev: PointerEvent) => {
     lastClientX = ev.clientX;
     lastClientY = ev.clientY;
-    updatePositions();
+    if (moveRaf) return;
+    moveRaf = requestAnimationFrame(() => {
+      moveRaf = 0;
+      updatePositions();
+    });
   };
 
   const onUp = () => {
+    const hadPendingMove = !!moveRaf;
+    if (moveRaf) cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+    if (hadPendingMove) updatePositions(); // flush: posição final do dedo vale
     cancelAnimationFrame(autoScrollRaf);
     setSnapX(null);
     clipEl?.classList.remove("gc-clip-dragging");
@@ -458,15 +469,28 @@ export function Timeline() {
     const startT = usePlayback.getState().playhead;
     let moved = false;
     if (!isTouch) scrubTo(e.clientX);
-    const move = (ev: PointerEvent) => {
-      if (Math.abs(ev.clientX - startX) > 4) moved = true;
+    // coalesce por rAF: seek redesenha o preview inteiro — 1/frame basta
+    let pendingX: number | null = null;
+    let scrubRaf = 0;
+    const applyScrub = () => {
+      scrubRaf = 0;
+      if (pendingX == null) return;
+      const x = pendingX;
+      pendingX = null;
       if (isTouch) {
-        if (moved) engine.seek(Math.max(0, startT + (ev.clientX - startX) / zoom), { mode: playheadMode, magnetTh: 10 / zoom });
+        if (moved) engine.seek(Math.max(0, startT + (x - startX) / zoom), { mode: playheadMode, magnetTh: 10 / zoom });
       } else {
-        scrubTo(ev.clientX);
+        scrubTo(x);
       }
     };
+    const move = (ev: PointerEvent) => {
+      if (Math.abs(ev.clientX - startX) > 4) moved = true;
+      pendingX = ev.clientX;
+      if (!scrubRaf) scrubRaf = requestAnimationFrame(applyScrub);
+    };
     const cleanup = () => {
+      if (scrubRaf) cancelAnimationFrame(scrubRaf);
+      scrubRaf = 0;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
@@ -474,10 +498,12 @@ export function Timeline() {
     const up = (ev: PointerEvent) => {
       cleanup();
       if (isTouch && !moved) scrubTo(ev.clientX);
+      else { pendingX = ev.clientX; applyScrub(); } // flush na posição final
       if (wasPlaying) engine.play();
     };
     const cancel = () => {
       cleanup();
+      pendingX = null;
       if (wasPlaying) engine.play();
     };
     window.addEventListener("pointermove", move);
@@ -692,23 +718,38 @@ export function Timeline() {
 
     autoScrollRef.current = requestAnimationFrame(stepAutoScroll);
 
-    const onMove = (ev: PointerEvent) => {
+    // coalesce por rAF: setMarquee+seleção 1×/frame, não por evento
+    let pendingEv: { clientX: number; clientY: number } | null = null;
+    let marqueeRaf = 0;
+    const applyMarquee = () => {
+      marqueeRaf = 0;
       const m = marqueeRef.current;
       const cEl = contentRef.current;
-      if (!m || !cEl) return;
-
-      const curX = Math.max(0, ev.clientX - cEl.getBoundingClientRect().left - headerW());
-      const curY = Math.max(0, ev.clientY - cEl.getBoundingClientRect().top);
+      if (!m || !cEl || !pendingEv) return;
+      const rect = cEl.getBoundingClientRect();
+      const curX = Math.max(0, pendingEv.clientX - rect.left - headerW());
+      const curY = Math.max(0, pendingEv.clientY - rect.top);
       m.currentX = curX;
       m.currentY = curY;
-      m.clientX = ev.clientX;
-      m.clientY = ev.clientY;
-
+      m.clientX = pendingEv.clientX;
+      m.clientY = pendingEv.clientY;
+      pendingEv = null;
       setMarquee({ ...m });
       updateSelection(curX, curY);
     };
+    const onMove = (ev: PointerEvent) => {
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      if (!marqueeRaf) marqueeRaf = requestAnimationFrame(applyMarquee);
+    };
 
     const onUp = (ev: PointerEvent) => {
+      const hadPendingMarquee = !!marqueeRaf || !!pendingEv;
+      if (marqueeRaf) cancelAnimationFrame(marqueeRaf);
+      marqueeRaf = 0;
+      if (hadPendingMarquee) {
+        pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+        applyMarquee(); // flush: caixa final antes de decidir clique/seleção
+      }
       if (autoScrollRef.current) {
         cancelAnimationFrame(autoScrollRef.current);
         autoScrollRef.current = null;
@@ -2013,26 +2054,30 @@ function ClipContent({
 
 function Waveform({ peaks, mediaDuration, clip, color }: { peaks: number[]; mediaDuration: number; clip: Clip; color?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  // deps por CAMPO (não [clip]): arrastar o clipe troca o objeto a cada
+  // frame e redesenhava a waveform inteira mesmo sem mudar a forma dela
+  const { inPoint, outPoint, duration, speed, speedCurve, reversed } = clip;
   useEffect(() => {
     const cv = ref.current;
     if (!cv) return;
-    const w = cv.clientWidth || 10;
+    // backing com teto de 1024px e DPR 1: waveform é enfeite de fundo do
+    // clipe — em zoom alto/DPR 2 o canvas passava de 4000px de largura
+    const w = Math.max(10, Math.min(1024, cv.clientWidth || 10));
     const h = cv.clientHeight || 30;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    cv.width = w * dpr;
-    cv.height = h * dpr;
+    if (cv.width !== w) cv.width = w;
+    if (cv.height !== h) cv.height = h;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = color ?? "rgba(251, 191, 36, 0.75)";
     const mid = h / 2;
+    const mapClip = { inPoint, outPoint, duration, speed, speedCurve, reversed };
     for (let x = 0; x < w; x++) {
-      const t = sourceTimeAt(clip, (x / w) * clip.duration);
+      const t = sourceTimeAt(mapClip, (x / w) * duration);
       const idx = Math.min(peaks.length - 1, Math.max(0, Math.floor((t / mediaDuration) * peaks.length)));
       const amp = peaks[idx] * (h / 2 - 3);
       ctx.fillRect(x, mid - amp, 1, amp * 2 || 1);
     }
-  }, [peaks, mediaDuration, clip, color]);
+  }, [peaks, mediaDuration, inPoint, outPoint, duration, speed, speedCurve, reversed, color]);
   return <canvas ref={ref} className="absolute inset-0 h-full w-full" />;
 }

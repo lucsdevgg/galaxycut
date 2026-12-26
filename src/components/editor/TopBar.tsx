@@ -337,7 +337,7 @@ export function TopBar({
           size="sm"
           data-tutorial="export"
           onClick={onExport}
-          className="gc-cta h-7 shrink-0 gap-1.5 bg-[var(--gc-accent)] px-2 min-[420px]:px-3 text-xs font-semibold text-black hover:bg-[var(--gc-accent-hover)]"
+          className="h-7 shrink-0 gap-1.5 bg-[var(--gc-accent)] px-2 min-[420px]:px-3 text-xs font-semibold text-black hover:bg-[var(--gc-accent-hover)]"
         >
           <Download className="h-3.5 w-3.5" />
           <span>{t("tb.export")}</span>

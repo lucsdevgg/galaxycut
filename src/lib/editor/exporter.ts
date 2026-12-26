@@ -415,17 +415,6 @@ export async function exportJpg(): Promise<ExportResult> {
   return { blob, ext: "jpg", mime: "image/jpeg" };
 }
 
-export function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
-
 /** Gera SRT a partir dos clipes de texto na track de legendas. */
 export function buildSrt(project: ProjectMeta, clips: Clip[]): string {
   void project;

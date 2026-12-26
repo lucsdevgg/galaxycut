@@ -117,6 +117,14 @@ export async function bakeBackgroundRemovedVideo(
       } as VideoFrameInit);
       encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
       frame.close();
+      // backpressure: não empilha quadros na fila do encoder (memória
+      // de GPU/CPU no aparelho fraco) — espera drenar abaixo do teto
+      let guard = 0;
+      while (encoder.encodeQueueSize > 4 && guard++ < 20000) {
+        if (opts.signal?.aborted) throw new Error("cancelado");
+        if (encodeError) throw encodeError instanceof Error ? encodeError : new Error(String(encodeError));
+        await new Promise((r) => setTimeout(r, 12));
+      }
       opts.onProgress?.((i + 1) / total);
       // respiro pra UI não congelar no notebook fraco
       if (i % 5 === 4) await new Promise((r) => setTimeout(r, 0));

@@ -2,7 +2,7 @@
 // o mesmo código roda nos dois lugares, mudando só o destino do arquivo exportado.
 "use client";
 
-import { downloadBlob } from "./exporter";
+import { downloadBlob } from "./download";
 
 export interface DesktopSavedMedia {
   id: string;

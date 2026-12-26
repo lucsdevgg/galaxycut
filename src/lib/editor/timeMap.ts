@@ -145,11 +145,16 @@ interface CurveTable {
   total: number;
 }
 
-const tableCache = new WeakMap<object, { curve: SpeedCurvePoint[] | undefined; table: CurveTable }>();
+// cache chaveado pelo ARRAY da curva (não pela identidade do clipe):
+// cópias rasas do clipe (flatten/trim/drag) compartilham o mesmo array
+// e reusam a tabela; curva nova (edição) = array novo = tabela nova.
+const tableCache = new WeakMap<SpeedCurvePoint[], CurveTable>();
 
 function curveTable(c: TimeMapClip): CurveTable {
-  const cached = tableCache.get(c as object);
-  if (cached && cached.curve === c.speedCurve) return cached.table;
+  if (c.speedCurve) {
+    const cached = tableCache.get(c.speedCurve);
+    if (cached) return cached;
+  }
   const pts = sortedCurve(c.speedCurve ?? []);
   // Simpson ADAPTATIVO por segmento: subdivisão uniforme (48/segmento)
   // errava ~40ms de duração numa curva íngreme 0.1×→8× easeInOut (o
@@ -169,7 +174,11 @@ function curveTable(c: TimeMapClip): CurveTable {
     const b0 = breaks[s + 1];
     // pilha de intervalos [a, b, fa, fm, fb, tol, profundidade]
     const stack: [number, number, number, number, number, number, number][] = [
-      [a0, b0, f(a0), f((a0 + b0) / 2), f(b0), 1e-10, 0],
+      // tolerância 5e-10 (era 1e-10): 1e-7 errava ~5ms no corte de curva
+      // íngreme e 1e-9 estourava 1ms nos nós de áudio — 5e-10 é o maior
+      // valor com margem que passa na suíte (folhas mais grossas =
+      // interpolação linear do uAtRel mais grosseira, não só a integral)
+      [a0, b0, f(a0), f((a0 + b0) / 2), f(b0), 5e-10, 0],
     ];
     while (stack.length) {
       const [a, b, fa, fm, fb, tol, depth] = stack.pop()!;
@@ -195,7 +204,7 @@ function curveTable(c: TimeMapClip): CurveTable {
     }
   }
   const table: CurveTable = { us, acc, total };
-  tableCache.set(c as object, { curve: c.speedCurve, table });
+  if (c.speedCurve) tableCache.set(c.speedCurve, table);
   return table;
 }
 
