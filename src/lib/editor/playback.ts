@@ -8,6 +8,7 @@ import { computeEffectiveDuration, usePlayback, useProject } from "./store";
 import { registry } from "./media";
 import { audioEngine } from "./audio";
 import { drawFrame, MediaStatus } from "./render";
+import { flattenClips } from "./compound";
 import { Clip, clipEnd, fadeEnvelope, volumeAt, type Track } from "./types";
 import { useSettings, type PlayheadMode, type PreviewQuality } from "./settings";
 import { toast } from "sonner";
@@ -159,7 +160,7 @@ class PlaybackEngine {
    *  carregamento dos arquivos que ainda não estão prontos. null = tudo pronto.
    *  v9.4.2: conta só a mídia PERTO da seta (mesma janela do gate do play). */
   prepareProgress(): number | null {
-    const { clips } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     const t = usePlayback.getState().playhead;
     let sum = 0;
     let n = 0;
@@ -525,7 +526,8 @@ class PlaybackEngine {
    *  remoto lento no fim da edição travava o play inteiro "carregando".
    *  O buffering do meio da reprodução segue com o freeze do relógio. */
   allMediaReady(): boolean {
-    const { clips, media } = useProject.getState();
+    const { media } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     const t = usePlayback.getState().playhead;
     for (const c of clips) {
       if (c.kind === "text" || c.videoHidden) continue;
@@ -587,7 +589,7 @@ class PlaybackEngine {
   /** P-02: libera decodificadores longe da seta quando passa do teto. */
   private evictFarElements(t: number) {
     if (this.elements.size <= MAX_LIVE_ELEMENTS) return;
-    const { clips } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     const nearMedia = new Set<string>();
     for (const c of clips) {
       if (c.mediaId && c.start <= t + 15 && clipEnd(c) >= t - 10) nearMedia.add(c.mediaId);
@@ -610,7 +612,8 @@ class PlaybackEngine {
   }
 
   private syncPool() {
-    const { clips, media } = useProject.getState();
+    const { media } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     const liveClipIds = new Set(clips.map((c) => c.id));
     // remove bindings de clipes apagados
     for (const [clipId] of this.bindings) {
@@ -720,7 +723,7 @@ class PlaybackEngine {
   activeClips(t: number): Clip[] {
     // v9.4.3 perf: array REUSADO (o filter() alocava uma lista nova a cada
     // frame — 60x por segundo na fila de render).
-    const { clips } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     const out = this.activeScratch;
     out.length = 0;
     for (const c of clips) {
@@ -741,7 +744,7 @@ class PlaybackEngine {
 
   /** Sincroniza os elementos com o playhead (a "setinha" da timeline). */
   private syncMedia(t: number, playing: boolean) {
-    const { clips } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     // v9.4.3 perf: lista de ativos REUSADA (sem filter() alocado por frame)
     const active = this.syncActiveScratch;
     active.length = 0;
@@ -945,7 +948,8 @@ class PlaybackEngine {
 
   /** Nível de som (0..1) na posição da seta — alimenta a barrinha da toolbar. */
   levelAt(t: number): number {
-    const { clips, tracks, media } = useProject.getState();
+    const { tracks, media } = useProject.getState();
+    const clips = flattenClips(useProject.getState().clips);
     let lvl = 0;
     for (const c of clips) {
       if (c.kind !== "video" && c.kind !== "audio") continue;
@@ -1148,7 +1152,7 @@ class PlaybackEngine {
     } else if (mode === "magnet") {
       // magnético: gruda na borda dos clipes ao passar perto (estilo Kdenlive)
       const th = opts?.magnetTh ?? 0.08;
-      const { clips } = useProject.getState();
+      const clips = flattenClips(useProject.getState().clips);
       let best = target;
       let bestD = th;
       for (const c of clips) {

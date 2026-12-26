@@ -18,6 +18,7 @@ import type { WebCodecsHost } from "./webcodecs";
 import { useProject, computeEffectiveDuration } from "./store";
 import { registry } from "./media";
 import { drawFrame } from "./render";
+import { flattenClips } from "./compound";
 import { Clip, clipEnd, DEFAULT_AUDIO_FILTERS, obsParamsFor, volumeAt, fadeEnvelope } from "./types";
 import type { AudioFilterConfig } from "./types";
 import { buildVoiceChain, ensureVoicePitch } from "./voiceFx";
@@ -144,7 +145,8 @@ async function pickVideoCodec(format: OfflineOptions["format"], W: number, H: nu
 
 /** Mistura TODOS os clipes com som numa OfflineAudioContext e devolve o buffer. */
 export async function renderAudioMix(duration: number, onProgress?: (p: number) => void, onWarn?: (code: "pitch-bypass" | "gate-bypass") => void): Promise<AudioBuffer | null> {
-  const { clips, tracks } = useProject.getState();
+  const { tracks } = useProject.getState();
+  const clips = flattenClips(useProject.getState().clips);
   const withSound = clips.filter((c) => c.kind === "video" || c.kind === "audio");
   const audible = withSound.filter((c) => {
     const track = tracks.find((t) => t.id === c.trackId);
@@ -409,7 +411,8 @@ function seekVideo(v: HTMLVideoElement, time: number): Promise<void> {
 
 export async function exportOffline(opts: OfflineOptions): Promise<OfflineResult> {
   if (!offlineSupported()) throw new Error("WebCodecs indisponível");
-  const { project, tracks, clips } = useProject.getState();
+  const { project, tracks } = useProject.getState();
+  const clips = flattenClips(useProject.getState().clips);
   const effectiveDur = computeEffectiveDuration(clips, tracks);
   const duration = opts.duration && opts.duration > 0 ? opts.duration : effectiveDur;
   if (duration <= 0) throw new Error("Timeline vazia — adicione mídia antes de exportar.");

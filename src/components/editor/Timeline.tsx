@@ -311,6 +311,7 @@ export function Timeline() {
   const media = useProject((s) => s.media);
   const selectedId = useProject((s) => s.selectedId);
   const selectedIds = useProject((s) => s.selectedIds);
+  const markers = useProject((s) => s.markers);
   const duration = usePlayback((s) => s.duration);
   const playheadMode = useSettings((s) => s.playheadMode);
   const snapOn = useSettings((s) => s.snapEnabled);
@@ -794,6 +795,26 @@ export function Timeline() {
           <Button
             variant="ghost"
             size="sm"
+            className="h-7 gap-1 px-2 text-xs text-zinc-300 hover:bg-[#1c2430]"
+            aria-label={t("tl.marker")}
+            title={t("tl.markerHint")}
+            onClick={() => useProject.getState().addMarker(usePlayback.getState().playhead)}
+          >
+            <span className="block h-2.5 w-2.5 rotate-45 rounded-[2px] bg-amber-400" /> <span className="max-[1249px]:hidden">{t("tl.marker")}</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs text-zinc-300 hover:bg-[#1c2430]"
+            aria-label={t("tl.ungroup")}
+            disabled={!clips.find((c) => c.id === selectedId && c.kind === "compound")}
+            onClick={() => { if (useProject.getState().ungroupSelected()) engine.markDirty(); }}
+          >
+            <span className="max-[1249px]:hidden">{t("tl.ungroup")}</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
             className={`h-7 gap-1 px-2 text-xs text-zinc-300 hover:bg-[#1c2430]`}
             onClick={() => setSilenceOpen(true)}
             title={t("tl.silenceHint")}
@@ -1009,6 +1030,19 @@ export function Timeline() {
                   <div className="h-2 w-px bg-[#2a3546]" />
                 </div>
               ))}
+              {markers.map((m) => (
+                <button key={m.id} type="button" title={t("tl.markerHint")} aria-label={`${t("tl.marker")} ${fmtTick(m.time)}`}
+                  className="absolute top-0 z-10 flex -translate-x-1/2 flex-col items-center"
+                  style={{ left: m.time * zoom }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    if (e.altKey) useProject.getState().removeMarker(m.id);
+                    else engine.seek(m.time);
+                  }}>
+                  <span className="block h-2.5 w-2.5 rotate-45 rounded-[2px] bg-amber-400" />
+                  <span className="h-3 w-px bg-amber-400/70" />
+                </button>
+              ))}
             </div>
           </div>
 
@@ -1196,6 +1230,15 @@ export function Timeline() {
           <span className="text-[11px] font-medium text-zinc-200">
             {t("sel.mode")} · {t("sel.count", { n: selectedIds.length })}
           </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 gap-1 rounded-full border-[#2a3546] bg-transparent px-2.5 text-[10px] text-zinc-200 hover:bg-[#1c2430]"
+            disabled={selectedIds.length < 2}
+            onClick={() => { if (useProject.getState().groupSelected()) engine.markDirty(); }}
+          >
+            {t("tl.group")}
+          </Button>
           <Button
             size="sm"
             className="h-6 gap-1 rounded-full bg-red-500/90 px-2.5 text-[10px] font-semibold text-white hover:bg-red-500"
@@ -1871,7 +1914,7 @@ function ClipContent({
           <TypeIcon className="h-2.5 w-2.5 text-zinc-300" />
         )}
         <span className="min-w-0 truncate">
-          {missing ? "mídia ausente" : clip.kind === "text" ? (clip.text?.content ?? "Texto") : media?.name}
+          {missing ? "mídia ausente" : clip.kind === "compound" ? (clip.compoundName ?? "Compound") : clip.kind === "text" ? (clip.text?.content ?? "Texto") : media?.name}
         </span>
         <span className="ml-auto shrink-0 tabular-nums opacity-70">{(Math.round(clip.duration * 10) / 10).toFixed(1)}s</span>
         {clip.enhance && <Wand2 className="h-2.5 w-2.5 text-[var(--gc-accent)]" />}

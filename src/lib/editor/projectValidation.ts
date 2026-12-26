@@ -4,7 +4,7 @@
 // caminho aceitava o JSON como estava e o erro aparecia longe da causa
 // (crash/NaN no render). Agora: esquema/versão/tipos conferidos aqui, com
 // erro nomeando o campo — e quem chama decide sem corromper o projeto atual.
-import type { Clip, MediaFolder, MediaMeta, ProjectMeta, Track } from "./types";
+import type { Clip, Marker, MediaFolder, MediaMeta, ProjectMeta, Track } from "./types";
 import { durationFor, MAX_CURVE_POINTS, type SpeedCurvePoint } from "./timeMap";
 
 /** versão do formato de snapshot gravado a partir da Fase 1.
@@ -20,6 +20,7 @@ export interface ValidSnapshot {
   clips: Clip[];
   media: MediaMeta[];
   folders: MediaFolder[];
+  markers: Marker[];
 }
 
 export type ValidationResult =
@@ -29,7 +30,7 @@ export type ValidationResult =
 const MAX_TRACKS = 256;
 const MAX_CLIPS = 10000;
 const MAX_MEDIA = 10000;
-const CLIP_KINDS = new Set(["video", "image", "audio", "text"]);
+const CLIP_KINDS = new Set(["video", "image", "audio", "text", "compound"]);
 const TRACK_KINDS = new Set(["video", "audio", "text"]);
 const MEDIA_KINDS = new Set(["video", "image", "audio"]);
 
@@ -127,7 +128,7 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
       if (!isNonEmptyStr(c.id)) errors.push(`clips[${i}].id: esperado texto`);
       else if (clipIds.has(c.id)) errors.push(`clips[${i}].id: duplicado (${c.id})`);
       else clipIds.add(c.id);
-      if (!CLIP_KINDS.has(c.kind as string)) errors.push(`clips[${i}].kind: esperado video|image|audio|text`);
+      if (!CLIP_KINDS.has(c.kind as string)) errors.push(`clips[${i}].kind: esperado video|image|audio|text|compound`);
       if (!isNonEmptyStr(c.trackId)) errors.push(`clips[${i}].trackId: esperado texto`);
       else if (trackIds.size && !trackIds.has(c.trackId)) errors.push(`clips[${i}].trackId: faixa desconhecida (${c.trackId})`);
       if (!isFiniteNum(c.start) || c.start < 0) errors.push(`clips[${i}].start: esperado número >= 0`);
@@ -261,6 +262,21 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
       if (c.text !== undefined && !isObj(c.text)) errors.push(`clips[${i}].text: esperado objeto`);
       if (c.keyframes !== undefined && !Array.isArray(c.keyframes)) errors.push(`clips[${i}].keyframes: esperado lista`);
       if (c.effects !== undefined && !Array.isArray(c.effects)) errors.push(`clips[${i}].effects: esperado lista`);
+      if (c.kind === "compound") {
+        if (!Array.isArray(c.children) || !c.children.length || c.children.length > 1000)
+          errors.push(`clips[${i}].children: compound exige filhos (1..1000)`);
+        else if ((c.children as unknown[]).some((ch) => !isObj(ch) || ch.kind === "compound" || !CLIP_KINDS.has(ch.kind as string)))
+          errors.push(`clips[${i}].children: filho inválido ou compound aninhado`);
+      }
+    });
+  }
+
+  // marcadores (opcional, Fase 5)
+  if (raw.markers !== undefined) {
+    if (!Array.isArray(raw.markers) || raw.markers.length > 1000) errors.push("markers: esperado lista (<=1000)");
+    else raw.markers.forEach((m, i) => {
+      if (!isObj(m) || !isNonEmptyStr(m.id) || !isFiniteNum(m.time) || (m.time as number) < 0)
+        errors.push(`markers[${i}]: esperado {id, time>=0}`);
     });
   }
 
@@ -285,6 +301,7 @@ export function validateProjectSnapshot(raw: unknown): ValidationResult {
       clips: snap.clips,
       media: snap.media,
       folders: snap.folders ?? [],
+      markers: snap.markers ?? [],
     },
   };
 }
@@ -307,6 +324,7 @@ export function buildProjectBackup(snap: {
   clips: Clip[];
   media: MediaMeta[];
   folders?: MediaFolder[];
+  markers?: Marker[];
 }): ProjectBackup {
   return {
     app: "galaxycut",
@@ -321,6 +339,7 @@ export function buildProjectBackup(snap: {
       // peaks/miniatura são regeneráveis e pesam — fora do backup
       media: snap.media.map((m) => ({ ...m, peaks: undefined, thumbnail: undefined })),
       folders: snap.folders ?? [],
+      markers: snap.markers ?? [],
     },
   };
 }

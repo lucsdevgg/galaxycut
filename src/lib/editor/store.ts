@@ -10,6 +10,7 @@ import {
   Keyframe,
   MediaClipboard,
   MediaFolder,
+  Marker,
   MediaMeta,
   ProjectMeta,
   TextProps,
@@ -31,6 +32,7 @@ import { validateProjectSnapshot } from "./projectValidation";
 import { useSaveStatus } from "./saveStatus";
 import { useSettings } from "./settings";
 import { t } from "./i18n";
+import { groupClips, ungroupClip } from "./compound";
 import { hasSpeedCurve, isFreezeClip, relAtSource, sourceLength, sourceTimeAt, trimmedTimeMap, trimPartsPreserveTimeMap } from "./timeMap";
 
 
@@ -60,10 +62,12 @@ interface Snapshot {
   clips: Clip[];
   media: MediaMeta[];
   folders?: MediaFolder[];
+  markers?: Marker[];
 }
 
 interface ProjectState extends Snapshot {
   folders: MediaFolder[];
+  markers: Marker[];
   selectedId: string | null;
   /** seleção múltipla (Ctrl+clique / Ctrl+A) — selectedId é o principal */
   selectedIds: string[];
@@ -78,7 +82,7 @@ interface ProjectState extends Snapshot {
   clearProject: () => void;
   /** A-12: valida antes de entrar; inválido devolve false e o projeto
    *  atual fica intacto (nunca corrompe pra depois crashar no render). */
-  loadSnapshot: (s: { project: ProjectMeta; tracks: Track[]; clips: Clip[]; media: MediaMeta[]; folders?: MediaFolder[]; past?: Snapshot[]; future?: Snapshot[] }) => boolean;
+  loadSnapshot: (s: { project: ProjectMeta; tracks: Track[]; clips: Clip[]; media: MediaMeta[]; folders?: MediaFolder[]; markers?: Marker[]; past?: Snapshot[]; future?: Snapshot[] }) => boolean;
   // pastas de mídia
   currentFolderId: string | null;
   setCurrentFolderId: (id: string | null) => void;
@@ -152,6 +156,11 @@ interface ProjectState extends Snapshot {
   deselectAll: () => void;
   /** apaga todos os clipes da seleção múltipla (sem mexer nos da frente) */
   deleteSelected: () => number;
+  /** Fase 5: agrupa seleção num compound / desagrupa o selecionado */
+  groupSelected: () => boolean;
+  ungroupSelected: () => boolean;
+  addMarker: (time: number) => void;
+  removeMarker: (id: string) => void;
   /** modo seleção (duplo clique): clicar nos clipes vai marcando/desmarcando */
   batchMode: boolean;
   setBatchMode: (v: boolean) => void;
@@ -176,7 +185,7 @@ interface ProjectState extends Snapshot {
 }
 
 function snapshotJson(s: Snapshot): string {
-  return JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media: s.media, folders: s.folders ?? [] });
+  return JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media: s.media, folders: s.folders ?? [], markers: s.markers ?? [] });
 }
 
 function snap(s: ProjectState): Snapshot {
@@ -189,7 +198,7 @@ function snap(s: ProjectState): Snapshot {
     const { peaks: _peaks, thumbnail: _thumb, ...rest } = m;
     return rest;
   });
-  return JSON.parse(JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media, folders: s.folders })) as Snapshot;
+  return JSON.parse(JSON.stringify({ project: s.project, tracks: s.tracks, clips: s.clips, media, folders: s.folders, markers: s.markers })) as Snapshot;
 }
 
 /**
@@ -371,6 +380,7 @@ export const useProject = create<ProjectState>((set, get) => ({
   clips: [],
   media: [],
   folders: [],
+  markers: [],
   mediaClipboard: null,
   selectedId: null,
   selectedIds: [],
@@ -435,6 +445,7 @@ export const useProject = create<ProjectState>((set, get) => ({
       clips: [],
       media: [],
       folders: [],
+      markers: [],
       mediaClipboard: null,
       selectedId: null,
       selectedIds: [],
@@ -447,6 +458,7 @@ export const useProject = create<ProjectState>((set, get) => ({
     clips: Clip[];
     media: MediaMeta[];
     folders?: MediaFolder[];
+    markers?: Marker[];
     /** histórico salvo em disco (desktop): restaura o Ctrl+Z depois de fechar o app */
     past?: Snapshot[];
     future?: Snapshot[];
@@ -465,6 +477,7 @@ export const useProject = create<ProjectState>((set, get) => ({
       clips: valid.snapshot.clips,
       media: withHonestMissing(valid.snapshot.media),
       folders: valid.snapshot.folders,
+      markers: valid.snapshot.markers ?? [],
       mediaClipboard: null,
       selectedId: null,
       selectedIds: [],
@@ -958,6 +971,36 @@ export const useProject = create<ProjectState>((set, get) => ({
       selectedIds: [],
     }));
     return ids.size;
+  },
+  groupSelected: () => {
+    const st = get();
+    const ids = st.selectedIds.length > 1 ? st.selectedIds : st.selectedId ? [st.selectedId] : [];
+    const res = groupClips(st.clips, ids);
+    if (!res) return false;
+    st.pushHistory();
+    set({ clips: [...res.rest, res.compound], selectedId: res.compound.id, selectedIds: [res.compound.id] });
+    return true;
+  },
+  ungroupSelected: () => {
+    const st = get();
+    const clip = st.clips.find((c) => c.id === st.selectedId);
+    if (!clip || clip.kind !== "compound") return false;
+    st.pushHistory();
+    const children = ungroupClip(clip);
+    set({
+      clips: [...st.clips.filter((c) => c.id !== clip.id), ...children],
+      selectedId: children[0]?.id ?? null,
+      selectedIds: children.map((c) => c.id),
+    });
+    return true;
+  },
+  addMarker: (time) => {
+    get().pushHistory();
+    set((s) => ({ markers: [...s.markers, { id: uid(), time: Math.max(0, time) }].sort((a, b) => a.time - b.time) }));
+  },
+  removeMarker: (id) => {
+    get().pushHistory();
+    set((s) => ({ markers: s.markers.filter((m) => m.id !== id) }));
   },
   closeGapBefore: (id) => {
     const s = get();
@@ -1528,6 +1571,7 @@ export function currentSnapshot(): projects.ProjectSnapshot {
       missing: !registry.hasBlob(m.id),
     })),
     folders: s.folders,
+    markers: s.markers,
   };
 }
 

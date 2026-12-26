@@ -18,6 +18,7 @@ import {
 } from "./types";
 import { keyChroma, normalizeChroma } from "./chromaKey";
 import { applyColorGrade, hasColorGrade } from "./colorGrade";
+import { flattenClips } from "./compound";
 import { registry } from "./media";
 import { estimateWords } from "./subtitles";
 import { useSettings } from "./settings";
@@ -63,6 +64,7 @@ export function drawFrame(
   t: number,
   assets: RenderAssets
 ) {
+  clips = flattenClips(clips); // Fase 5: compound achata na entrada
   const W = project.width;
   const H = project.height;
   ctx.save();
