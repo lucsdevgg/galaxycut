@@ -33,6 +33,7 @@ import { useSaveStatus } from "./saveStatus";
 import { useSettings } from "./settings";
 import { t } from "./i18n";
 import { groupClips, ungroupClip } from "./compound";
+import { correctWord, deleteRangeRipple } from "./transcript";
 import { hasSpeedCurve, isFreezeClip, relAtSource, sourceLength, sourceTimeAt, trimmedTimeMap, trimPartsPreserveTimeMap } from "./timeMap";
 
 
@@ -160,6 +161,9 @@ interface ProjectState extends Snapshot {
   groupSelected: () => boolean;
   ungroupSelected: () => boolean;
   addMarker: (time: number) => void;
+  /** Fase 6: apaga trecho pela transcrição (ripple em todas as faixas) */
+  deleteTranscriptRange: (from: number, to: number) => void;
+  correctTranscriptWord: (clipId: string, wordIndex: number, text: string) => void;
   removeMarker: (id: string) => void;
   /** modo seleção (duplo clique): clicar nos clipes vai marcando/desmarcando */
   batchMode: boolean;
@@ -1001,6 +1005,17 @@ export const useProject = create<ProjectState>((set, get) => ({
   removeMarker: (id) => {
     get().pushHistory();
     set((s) => ({ markers: s.markers.filter((m) => m.id !== id) }));
+  },
+  deleteTranscriptRange: (from, to) => {
+    const st = get();
+    // margem de 60ms: timestamp do Whisper é aproximado, não comer fonema
+    const res = deleteRangeRipple(st.clips, st.markers, Math.max(0, from - 0.06), to + 0.06);
+    st.pushHistory();
+    set({ clips: res.clips, markers: res.markers, selectedId: null, selectedIds: [] });
+  },
+  correctTranscriptWord: (clipId, wordIndex, text) => {
+    get().pushHistory();
+    set((s) => ({ clips: correctWord(s.clips, clipId, wordIndex, text) }));
   },
   closeGapBefore: (id) => {
     const s = get();

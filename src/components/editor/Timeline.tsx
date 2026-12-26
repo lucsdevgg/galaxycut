@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import { registry } from "@/lib/editor/media";
 import { gcDrag } from "@/lib/editor/dnd";
 import { SilenceDialog } from "./SilenceDialog";
+import { TranscriptDialog } from "./TranscriptDialog";
 import { ToolbarScroll } from "./ToolbarScroll";
 import { BatchAudioDialog } from "./BatchAudioDialog";
 import { openTrimDialog } from "./TrimDialog";
@@ -329,6 +330,7 @@ export function Timeline() {
   const [snapX, setSnapX] = useState<number | null>(null); // guia de encaixe (px)
   const [dropHint, setDropHint] = useState<{ t: number; trackId: string; occupied: boolean } | null>(null);
   const [silenceOpen, setSilenceOpen] = useState(false);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [batchAudioOpen, setBatchAudioOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [showTrackTip, setShowTrackTip] = useState(true);
@@ -791,6 +793,15 @@ export function Timeline() {
             <Trash2 className="h-3.5 w-3.5" /> <span className="max-[1249px]:hidden">{t("tl.delete")}</span>{" "}
             {selectedIds.length > 1 ? `(${selectedIds.length})` : ""}{" "}
             <kbd className="rounded bg-[#1c2430] px-1 text-[9px] text-zinc-500">{delKey}</kbd>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs text-zinc-300 hover:bg-[#1c2430]"
+            aria-label={t("tr.title")}
+            onClick={() => setTranscriptOpen(true)}
+          >
+            <TypeIcon className="h-3.5 w-3.5 text-[var(--gc-accent)]" /> <span className="max-[1249px]:hidden">{t("tr.title")}</span>
           </Button>
           <Button
             variant="ghost"
@@ -1267,6 +1278,7 @@ export function Timeline() {
       )}
 
       <SilenceDialog open={silenceOpen} onOpenChange={setSilenceOpen} />
+      <TranscriptDialog open={transcriptOpen} onOpenChange={setTranscriptOpen} />
       <BatchAudioDialog open={batchAudioOpen} onOpenChange={setBatchAudioOpen} />
 
       {/* juntar clipes: todas as faixas ou uma específica */}
