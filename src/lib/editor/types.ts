@@ -9,7 +9,7 @@ export type { ChromaKeyParams } from "./chromaKey";
 import { trimmedTimeMap, type SpeedCurvePoint } from "./timeMap";
 export type { SpeedCurvePoint } from "./timeMap";
 
-export type ClipKind = "video" | "image" | "audio" | "text";
+export type ClipKind = "video" | "image" | "audio" | "text" | "compound";
 export type TrackKind = "video" | "audio" | "text";
 
 /** Palavra com tempo de fala (karaokê da legenda). Tempos relativos ao INÍCIO do clipe. */
@@ -601,9 +601,15 @@ export interface Clip {
   colorGrade?: ColorGrade;
   /** Fase 4: estabilização (correções densas + força + zoom de margem) */
   stabilize?: StabilizeData;
+  /** Fase 5: compound clip — filhos com tempos relativos ao início dele */
+  children?: Clip[];
+  compoundName?: string;
   volumeEnvelope?: VolumePoint[];
   duckUnderVoice?: boolean;
 }
+
+/** Fase 5: marcador na régua da timeline */
+export interface Marker { id: string; time: number; label?: string; color?: string }
 
 export interface Track {
   id: string;
@@ -1092,6 +1098,7 @@ export function cloneClip(c: Clip, patch: Partial<Clip> = {}): Clip {
       hsl: merged.colorGrade.hsl ? Object.fromEntries(Object.entries(merged.colorGrade.hsl).map(([k, v]) => [k, v ? { ...v } : v])) : undefined,
       lut: merged.colorGrade.lut ? { ...merged.colorGrade.lut, data: [...merged.colorGrade.lut.data] } : undefined } : undefined,
     stabilize: merged.stabilize ? { ...merged.stabilize, points: merged.stabilize.points.map((pt) => ({ ...pt })) } : undefined,
+    children: merged.children?.map((ch) => cloneClip(ch)),
     volumeEnvelope: merged.volumeEnvelope?.map((v) => ({ ...v })),
     speedCurve: merged.speedCurve?.map((pt) => ({ ...pt })),
     text: merged.text ? { ...merged.text, words: merged.text.words?.map((w) => ({ ...w })) } : undefined,

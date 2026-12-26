@@ -3,7 +3,7 @@
 // os ARQUIVOS em si continuam no IndexedDB (mediaDB), sobrevivem ao F5.
 "use client";
 
-import { Clip, MediaFolder, MediaMeta, ProjectMeta, Track, uid } from "./types";
+import { Clip, Marker, MediaFolder, MediaMeta, ProjectMeta, Track, uid } from "./types";
 import { registry } from "./media";
 import { SNAPSHOT_VERSION, buildProjectBackup, validateProjectSnapshot } from "./projectValidation";
 
@@ -25,6 +25,7 @@ export interface ProjectSnapshot {
   clips: Clip[];
   media: MediaMeta[];
   folders?: MediaFolder[];
+  markers?: Marker[];
 }
 
 /** Resultado REAL de uma gravação (C-03): quem chama nunca presume sucesso. */
